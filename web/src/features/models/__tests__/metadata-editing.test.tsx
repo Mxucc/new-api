@@ -99,6 +99,9 @@ describe('model pricing entry', () => {
           },
         }
       }
+      if (url === '/api/option/') {
+        return { data: { success: true, message: '', data: [] } }
+      }
       return { data: { success: true, data: { items: [] } } }
     })
     const post = vi.spyOn(api, 'post')
@@ -176,6 +179,9 @@ describe('model pricing entry', () => {
             },
           },
         }
+      }
+      if (url === '/api/option/') {
+        return { data: { success: true, message: '', data: [] } }
       }
       return { data: { success: true, data: { items: [] } } }
     })
@@ -263,6 +269,9 @@ describe('model pricing entry', () => {
             },
           },
         }
+      }
+      if (url === '/api/option/') {
+        return { data: { success: true, message: '', data: [] } }
       }
       return { data: { success: true, data: { items: [] } } }
     })
