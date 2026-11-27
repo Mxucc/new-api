@@ -39,7 +39,7 @@ use super::{
     status_from_u16, stream_event_stall_timeout_for_request, synthetic_first_space_event,
 };
 
-pub(super) fn response_from_upstream(
+pub(crate) fn response_from_upstream(
     state: &AppState,
     config: &Config,
     ctx: ProxyRequest,
@@ -587,7 +587,7 @@ pub(super) async fn streamed_response_from_upstream(
     response
 }
 
-pub(super) fn stream_response_with_optional_permit(
+pub(crate) fn stream_response_with_optional_permit(
     state: Arc<AppState>,
     ctx: ProxyRequest,
     initial_permit: Option<RateLimitPermit>,

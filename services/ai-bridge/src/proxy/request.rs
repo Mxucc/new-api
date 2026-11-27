@@ -12,7 +12,7 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use serde_json::{Value, json};
+use serde_json::json;
 use url::Url;
 
 use crate::{
@@ -58,19 +58,36 @@ impl Error for UploadBodyStreamError {
     }
 }
 
+#[cfg(test)]
 pub(super) fn limited_upload_body_stream(
     body: Body,
     max_bytes: usize,
+) -> impl Stream<Item = Result<Bytes, UploadBodyStreamError>> + Send {
+    limited_upload_body_stream_tracked(
+        body,
+        max_bytes,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+}
+
+pub(super) fn limited_upload_body_stream_tracked(
+    body: Body,
+    max_bytes: usize,
+    limit_exceeded: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> impl Stream<Item = Result<Bytes, UploadBodyStreamError>> + Send {
     async_stream::try_stream! {
         let mut stream = body.into_data_stream();
         let mut seen = 0_usize;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(UploadBodyStreamError::Read)?;
-            seen = seen
-                .checked_add(chunk.len())
-                .ok_or(UploadBodyStreamError::LimitExceeded { limit: max_bytes })?;
+            let Some(next_seen) = seen.checked_add(chunk.len()) else {
+                limit_exceeded.store(true, std::sync::atomic::Ordering::Release);
+                Err(UploadBodyStreamError::LimitExceeded { limit: max_bytes })?;
+                unreachable!();
+            };
+            seen = next_seen;
             if seen > max_bytes {
+                limit_exceeded.store(true, std::sync::atomic::Ordering::Release);
                 Err(UploadBodyStreamError::LimitExceeded { limit: max_bytes })?;
             }
             yield chunk;
@@ -167,10 +184,10 @@ pub(super) fn request_content_length_exceeds_limit(
     request_content_length(headers).filter(|content_length| *content_length > max_body_bytes as u64)
 }
 
-pub(super) fn is_stream_request(_headers: &HeaderMap, body: &Bytes) -> bool {
-    // 优化：先用字节搜索快速过滤，避免对不包含 "stream" 或 "stream_options" 的请求进行 JSON 解析
-    // 使用 memchr 的 memmem 进行高效字节搜索，避免 windows() 的边界问题和并发问题
+pub(crate) fn is_stream_request(_headers: &HeaderMap, body: &Bytes) -> bool {
+    // 优化：先用字节搜索快速过滤，命中后使用零 DOM 结构反序列化跳过 messages/input/tools 堆分配
     use memchr::memmem;
+    use serde::Deserialize as _;
 
     let has_stream_marker = memmem::find(body, b"\"stream\"").is_some()
         || memmem::find(body, b"\"stream_options\"").is_some();
@@ -179,23 +196,30 @@ pub(super) fn is_stream_request(_headers: &HeaderMap, body: &Bytes) -> bool {
         return false;
     }
 
+    fn deserialize_present<'de, D>(deserializer: D) -> Result<bool, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MinimalStreamCheck {
+        #[serde(default)]
+        stream: Option<bool>,
+        #[serde(
+            default,
+            rename = "stream_options",
+            deserialize_with = "deserialize_present"
+        )]
+        stream_options_present: bool,
+    }
+
     // 完整逻辑：检查 stream 字段和 stream_options
-    // 如果存在 stream_options，则认为是流式请求（即使 stream 字段不存在或为 false）
-    serde_json::from_slice::<Value>(body)
+    // 如果存在 stream_options（含 null），则认为是流式请求（即使 stream 字段不存在或为 false）
+    serde_json::from_slice::<MinimalStreamCheck>(body)
         .ok()
-        .map(|value| {
-            // 检查 stream 字段是否为 true
-            if value
-                .get("stream")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            // 如果 stream_options 存在，则认为是流式请求
-            value.get("stream_options").is_some()
-        })
-        .unwrap_or(false)
+        .is_some_and(|check| check.stream.unwrap_or(false) || check.stream_options_present)
 }
 
 pub(crate) fn stream_event_stall_timeout_for_request(ctx: &ProxyRequest) -> Option<Duration> {
@@ -281,7 +305,7 @@ pub(super) fn header_contains(headers: &HeaderMap, name: HeaderName, needle: &st
         .unwrap_or(false)
 }
 
-pub(super) fn build_upstream_url(base_url: &Url, uri: &Uri) -> Url {
+pub(crate) fn build_upstream_url(base_url: &Url, uri: &Uri) -> Url {
     let base = base_url.as_str().trim_end_matches('/');
     let path_and_query = uri
         .path_and_query()
@@ -311,7 +335,7 @@ fn should_skip_request_header(
             .starts_with(&internal_prefix.to_ascii_lowercase())
 }
 
-pub(super) fn upstream_request_headers(
+pub(crate) fn upstream_request_headers(
     headers: &HeaderMap,
     internal_header_prefix: &str,
     client_ip: IpAddr,
@@ -341,7 +365,7 @@ fn set_client_ip_forwarding_headers(headers: &mut HeaderMap, client_ip: IpAddr) 
     );
 }
 
-pub(super) fn filtered_response_headers(headers: &reqwest::header::HeaderMap) -> HeaderMap {
+pub(crate) fn filtered_response_headers(headers: &reqwest::header::HeaderMap) -> HeaderMap {
     let mut filtered = HeaderMap::new();
     let connection_headers = connection_header_names(headers);
     for (name, value) in headers.iter() {
@@ -383,7 +407,7 @@ fn is_hop_by_hop_header(name: &str) -> bool {
     )
 }
 
-pub(super) fn json_error_response(status: StatusCode, error: &str, code: &str) -> Response<Body> {
+pub(crate) fn json_error_response(status: StatusCode, error: &str, code: &str) -> Response<Body> {
     let body = json!({
         "error": error,
         "code": code,
@@ -425,7 +449,7 @@ pub(super) fn payload_too_large_response(
     )
 }
 
-pub(super) fn cyber_policy_json_error_response() -> Response<Body> {
+pub(crate) fn cyber_policy_json_error_response() -> Response<Body> {
     json_error_response(
         StatusCode::FORBIDDEN,
         CYBER_POLICY_BLOCK_MESSAGE,

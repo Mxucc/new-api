@@ -194,16 +194,16 @@ impl SseStreamStep {
 }
 
 #[derive(Default)]
-pub(super) struct SseEventBuffer {
+pub(crate) struct SseEventBuffer {
     pending: Vec<u8>,
 }
 
-pub(super) struct SseFrame {
-    pub(super) bytes: Bytes,
+pub(crate) struct SseFrame {
+    pub(crate) bytes: Bytes,
 }
 
 impl SseEventBuffer {
-    pub(super) fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
         self.pending.extend_from_slice(chunk);
         let mut frames = Vec::new();
 
@@ -217,11 +217,11 @@ impl SseEventBuffer {
         frames
     }
 
-    pub(super) fn buffered_len(&self) -> usize {
+    pub(crate) fn buffered_len(&self) -> usize {
         self.pending.len()
     }
 
-    pub(super) fn take_remaining(&mut self) -> Option<Bytes> {
+    pub(crate) fn take_remaining(&mut self) -> Option<Bytes> {
         if self.pending.is_empty() {
             return None;
         }
@@ -391,7 +391,7 @@ fn json_chunk_has_cyber_policy_error(chunk: &[u8]) -> bool {
         || contains_substring_case_insensitive(chunk, b"\"code\": \"cyber_policy\"")
 }
 
-pub(super) fn sse_frame_has_cyber_policy_error(frame: &[u8]) -> bool {
+pub(crate) fn sse_frame_has_cyber_policy_error(frame: &[u8]) -> bool {
     // Fast path: short-circuit if frame doesn't contain "cyber_policy" substring
     // This avoids expensive JSON parsing for the vast majority of SSE frames
     // Use a simple byte search that works for both ASCII and UTF-8
@@ -450,12 +450,12 @@ pub(super) fn sse_frame_is_stream_progress(frame: &[u8]) -> bool {
     json_value_is_stream_progress(&value) || event_name.is_some_and(stream_event_name_is_progress)
 }
 
-pub(super) struct SseField<'a> {
-    pub(super) name: &'a str,
-    pub(super) value: &'a str,
+pub(crate) struct SseField<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) value: &'a str,
 }
 
-pub(super) struct SseFrameFields<'a> {
+pub(crate) struct SseFrameFields<'a> {
     frame: &'a [u8],
     start: usize,
 }
@@ -505,7 +505,7 @@ impl<'a> Iterator for SseFrameFields<'a> {
     }
 }
 
-pub(super) fn sse_frame_fields(frame: &[u8]) -> SseFrameFields<'_> {
+pub(crate) fn sse_frame_fields(frame: &[u8]) -> SseFrameFields<'_> {
     SseFrameFields { frame, start: 0 }
 }
 

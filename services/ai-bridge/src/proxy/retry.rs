@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
+use aho_corasick::AhoCorasick;
 use axum::http::StatusCode;
 use bytes::Bytes;
 use serde_json::Value;
@@ -16,7 +17,7 @@ pub(crate) struct BufferedUpstreamResponse {
 }
 
 impl BufferedUpstreamResponse {
-    pub(super) async fn from_response(upstream: reqwest::Response) -> reqwest::Result<Self> {
+    pub(crate) async fn from_response(upstream: reqwest::Response) -> reqwest::Result<Self> {
         let upstream_status = upstream.status().as_u16();
         let headers = upstream.headers().clone();
         let body = upstream.bytes().await?;
@@ -36,7 +37,7 @@ pub(crate) struct RetryPlan {
     pub(crate) upstream_status: u16,
 }
 
-pub(super) enum StreamUpstreamResponse {
+pub(crate) enum StreamUpstreamResponse {
     Response(reqwest::Response),
     Buffered(BufferedUpstreamResponse),
 }
@@ -93,7 +94,7 @@ pub(super) fn cyber_policy_check_has_error(check: &CyberPolicyCheck) -> bool {
             .is_some_and(|nested| cyber_policy_check_has_error(nested))
 }
 
-pub(super) fn buffered_upstream_response_has_cyber_policy_error(
+pub(crate) fn buffered_upstream_response_has_cyber_policy_error(
     upstream: &BufferedUpstreamResponse,
 ) -> bool {
     body_has_cyber_policy_error(&upstream.body)
@@ -307,19 +308,33 @@ pub(super) fn retry_reason_for_status(config: &Config, status: u16) -> Option<&'
     }
 }
 
-/// 字节级快速路径：检查 body 是否可能包含 quota 错误关键词。
+const QUOTA_ERROR_FAST_PATTERNS: &[&str] = &[
+    "insufficient",
+    "balance",
+    "quota",
+    "credit",
+    "billing",
+    "额度",
+    "余额",
+    "预扣费",
+    "订阅",
+];
+
+static QUOTA_ERROR_FAST_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
+
+fn quota_error_fast_matcher() -> &'static AhoCorasick {
+    QUOTA_ERROR_FAST_MATCHER.get_or_init(|| {
+        AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(QUOTA_ERROR_FAST_PATTERNS)
+            .expect("static quota error patterns must compile")
+    })
+}
+
+/// 字节级快速路径：使用单趟 Aho-Corasick DFA 检查 body 是否可能包含 quota 错误关键词。
 /// 如果不包含任何关键词，跳过昂贵的 JSON 解析。
 fn body_may_have_quota_error(body: &[u8]) -> bool {
-    contains_substring_case_insensitive(body, b"insufficient")
-        || contains_substring_case_insensitive(body, b"balance")
-        || contains_substring_case_insensitive(body, b"quota")
-        || contains_substring_case_insensitive(body, b"credit")
-        || contains_substring_case_insensitive(body, b"billing")
-        || body
-            .windows(6)
-            .any(|w| w == "额度".as_bytes() || w == "余额".as_bytes())
-        || body.windows(9).any(|w| w == "预扣费".as_bytes())
-        || body.windows(6).any(|w| w == "订阅".as_bytes())
+    !body.is_empty() && quota_error_fast_matcher().is_match(body)
 }
 
 pub(super) fn retry_reason_for_body(upstream_status: u16, body: &[u8]) -> Option<&'static str> {

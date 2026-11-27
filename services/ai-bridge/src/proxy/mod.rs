@@ -38,22 +38,27 @@ mod types;
 
 use request::*;
 pub(crate) use request::{
-    cyber_policy_json_error_payload, cyber_policy_sse_error_event,
-    stream_event_stall_timeout_for_request,
+    build_upstream_url, cyber_policy_json_error_payload, cyber_policy_json_error_response,
+    cyber_policy_sse_error_event, filtered_response_headers, is_stream_request,
+    json_error_response, stream_event_stall_timeout_for_request, upstream_request_headers,
 };
 use retry::*;
 pub(crate) use retry::{
-    BufferedUpstreamResponse, RetryPlan, UpstreamRetryDecision, body_has_cyber_policy_error,
-    classify_upstream_response_for_retry, retry_plan_for_upstream_request_error,
+    BufferedUpstreamResponse, RetryPlan, StreamUpstreamResponse, UpstreamRetryDecision,
+    body_has_cyber_policy_error, buffered_upstream_response_has_cyber_policy_error,
+    classify_upstream_response_for_retry, final_upstream_error_should_passthrough,
+    retry_plan_for_upstream_request_error,
 };
 pub(crate) use sse::{
-    CyberPolicyJsonInspector, done_bytes, heartbeat_bytes, sse_body_has_cyber_policy_error,
-    sse_data_bytes, sse_event_bytes, sse_response, stream_event_stall_max_attempts,
-    upstream_error_event,
+    CyberPolicyJsonInspector, SseEventBuffer, done_bytes, heartbeat_bytes,
+    sse_body_has_cyber_policy_error, sse_data_bytes, sse_event_bytes, sse_frame_fields,
+    sse_frame_has_cyber_policy_error, sse_response, stream_event_stall_max_attempts,
+    upstream_error_event, upstream_response_error_event,
 };
 use stream::*;
 pub(crate) use stream::{
     process_sse_stream_with_stall_retry, record_auth_failure_on_stream_completion,
+    response_from_upstream, stream_response_with_optional_permit,
 };
 use tool_filter::*;
 use types::*;
@@ -78,6 +83,7 @@ pub struct AppState {
     pub whitelist_cache: Arc<WhitelistCache>,
     pub forensic_writer: Arc<ForensicWriter>,
     pub(crate) observability: Arc<Observability>,
+    pub tool_compat: Arc<crate::tool_compat::ToolCompatState>,
 }
 
 // Note: AppState does not implement Clone because:
@@ -221,6 +227,7 @@ impl AppState {
             whitelist_cache,
             forensic_writer,
             observability,
+            tool_compat: Arc::new(crate::tool_compat::ToolCompatState::new()),
         })
     }
 
@@ -236,6 +243,10 @@ impl AppState {
 
     pub(crate) fn config_snapshot(&self) -> Arc<Config> {
         self.runtime.load().config.clone()
+    }
+
+    pub(crate) fn client_snapshot(&self) -> Client {
+        self.runtime.load().client.clone()
     }
 
     pub(crate) fn uptime(&self) -> Duration {
@@ -282,7 +293,9 @@ impl RuntimeState {
         let mut client_builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .tcp_keepalive(std::time::Duration::from_secs(60));
+            .pool_max_idle_per_host(64)
+            .tcp_keepalive(std::time::Duration::from_secs(60))
+            .tcp_nodelay(true);
 
         if let Some(timeout) = config.request_timeout {
             client_builder = client_builder.timeout(timeout);
@@ -308,7 +321,7 @@ impl RuntimeState {
 }
 
 impl ProxyRequest {
-    fn method_str(&self) -> &str {
+    pub(crate) fn method_str(&self) -> &str {
         self.method.as_str()
     }
 
@@ -323,7 +336,7 @@ impl ProxyRequest {
         }
     }
 
-    fn with_queue_wait(mut self, queue_wait: Duration) -> Self {
+    pub(crate) fn with_queue_wait(mut self, queue_wait: Duration) -> Self {
         self.queue_started_at = None;
         self.queue_wait = queue_wait;
         self
@@ -1069,53 +1082,59 @@ pub async fn handle_protocol(
                 && let Ok(updated_body) = serde_json::to_vec(&json)
             {
                 let original_body_bytes = body.len();
-                let model_for_log = meta.model.as_deref().unwrap_or("unknown").to_owned();
+                let model_for_log = if runtime.config.debug_output {
+                    Some(meta.model.as_deref().unwrap_or("unknown").to_owned())
+                } else {
+                    None
+                };
                 drop(meta);
                 body = Bytes::from(updated_body);
 
-                if structured_output_schema_normalized {
-                    logger::log_debug_operation(
-                        &runtime.config,
-                        &api_key,
-                        method.as_str(),
-                        &path,
-                        "structured_output_schema_normalized",
-                        format!(
-                            "original_body_bytes={original_body_bytes} normalized_body_bytes={} model={:?}",
-                            body.len(),
-                            model_for_log
-                        ),
-                    );
-                }
+                if let Some(model_for_log) = model_for_log.as_deref() {
+                    if structured_output_schema_normalized {
+                        logger::log_debug_operation(
+                            &runtime.config,
+                            &api_key,
+                            method.as_str(),
+                            &path,
+                            "structured_output_schema_normalized",
+                            format!(
+                                "original_body_bytes={original_body_bytes} normalized_body_bytes={} model={:?}",
+                                body.len(),
+                                model_for_log
+                            ),
+                        );
+                    }
 
-                if responses_compat_normalized {
-                    logger::log_debug_operation(
-                        &runtime.config,
-                        &api_key,
-                        method.as_str(),
-                        &path,
-                        "responses_compat_normalized",
-                        format!(
-                            "original_body_bytes={original_body_bytes} normalized_body_bytes={} model={:?}",
-                            body.len(),
-                            model_for_log
-                        ),
-                    );
-                }
+                    if responses_compat_normalized {
+                        logger::log_debug_operation(
+                            &runtime.config,
+                            &api_key,
+                            method.as_str(),
+                            &path,
+                            "responses_compat_normalized",
+                            format!(
+                                "original_body_bytes={original_body_bytes} normalized_body_bytes={} model={:?}",
+                                body.len(),
+                                model_for_log
+                            ),
+                        );
+                    }
 
-                if tools_filtered {
-                    logger::log_debug_operation(
-                        &runtime.config,
-                        &api_key,
-                        method.as_str(),
-                        &path,
-                        "tools_filtered",
-                        format!(
-                            "original_body_bytes={original_body_bytes} filtered_body_bytes={} model={:?}",
-                            body.len(),
-                            model_for_log
-                        ),
-                    );
+                    if tools_filtered {
+                        logger::log_debug_operation(
+                            &runtime.config,
+                            &api_key,
+                            method.as_str(),
+                            &path,
+                            "tools_filtered",
+                            format!(
+                                "original_body_bytes={original_body_bytes} filtered_body_bytes={} model={:?}",
+                                body.len(),
+                                model_for_log
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -1149,18 +1168,20 @@ pub async fn handle_protocol(
         is_image_generation,
     };
 
-    logger::log_debug_operation(
-        &ctx.config,
-        &ctx.api_key,
-        ctx.method_str(),
-        &ctx.path,
-        "request_received",
-        format!(
-            "body_bytes={} headers={}",
-            ctx.body.len(),
-            ctx.headers.len()
-        ),
-    );
+    if ctx.config.debug_output {
+        logger::log_debug_operation(
+            &ctx.config,
+            &ctx.api_key,
+            ctx.method_str(),
+            &ctx.path,
+            "request_received",
+            format!(
+                "body_bytes={} headers={}",
+                ctx.body.len(),
+                ctx.headers.len()
+            ),
+        );
+    }
 
     if sse_image::is_image_endpoint(&ctx.path) {
         return sse_image::handle_image_request(state, ctx);
@@ -1168,6 +1189,54 @@ pub async fn handle_protocol(
 
     if is_responses_nonstream_image_generation_request(&ctx) {
         return sse_image::handle_image_json_request(state, ctx);
+    }
+
+    if ctx.config.responses_tool_compat_enabled
+        && !should_use_responses_nonstream_chat_fallback(&ctx)
+        && let Some(gpt_model) = crate::tool_compat::match_eligible_gpt_responses_model(
+            &ctx.method,
+            &ctx.path,
+            &ctx.body,
+            ctx.is_image_generation,
+        )
+    {
+        let is_whitelisted = ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key);
+        if is_stream_request(&ctx.headers, &ctx.body) {
+            let permit = if is_whitelisted {
+                Some(state.rate_limiter.force_acquire(ctx.api_key.identity()))
+            } else {
+                state.rate_limiter.try_acquire(ctx.api_key.identity())
+            };
+            return crate::tool_compat::runtime::forward_gpt_responses_stream(
+                state, ctx, permit, gpt_model,
+            )
+            .await;
+        }
+
+        let (permit, queued, queue_wait) = if is_whitelisted {
+            (
+                state.rate_limiter.force_acquire(ctx.api_key.identity()),
+                false,
+                Duration::ZERO,
+            )
+        } else if let Some(permit) = state.rate_limiter.try_acquire(ctx.api_key.identity()) {
+            (permit, false, Duration::ZERO)
+        } else {
+            let queue_started_at = Instant::now();
+            (
+                state.rate_limiter.acquire(ctx.api_key.identity()).await,
+                true,
+                queue_started_at.elapsed(),
+            )
+        };
+        return crate::tool_compat::runtime::forward_gpt_responses_nonstream(
+            state,
+            ctx.with_queue_wait(queue_wait),
+            permit,
+            queued,
+            gpt_model,
+        )
+        .await;
     }
 
     let is_whitelisted = ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key);
@@ -1269,43 +1338,67 @@ async fn forward_unbuffered_request_body(
     };
     let ctx = state.bind_runtime_snapshot(ctx.with_queue_wait(queue_wait));
 
-    let upstream =
-        match execute_unbuffered_upstream(&ctx, body, ctx.config.max_upload_body_bytes).await {
-            Ok(upstream) => upstream,
-            Err(error) if request_error_is_upload_body_limit(&error) => {
-                drop(permit);
-                warn!(
-                    path = %ctx.path,
-                    max_upload_body_bytes = ctx.config.max_upload_body_bytes,
-                    "streaming upload exceeded configured body limit"
-                );
-                return payload_too_large_response(
-                    &ctx.api_key,
-                    &ctx.method,
-                    &ctx.path,
-                    ctx.started_at,
-                );
-            }
-            Err(error) => {
-                drop(permit);
-                error!(error = %error, path = %ctx.path, "unbuffered upstream request failed");
-                log_bad_gateway_final_request(
-                    &ctx.config,
-                    &ctx,
-                    "unbuffered_upstream_request_error_final",
-                    Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    None,
-                    None,
-                    Some(&logger::error_chain(&error)),
-                );
-                log_proxy_request(&ctx, StatusCode::BAD_GATEWAY.as_u16(), queued, None);
-                return json_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream request failed",
-                    "bad_gateway",
-                );
-            }
-        };
+    let upload_limit_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let upstream = match execute_unbuffered_upstream(
+        &ctx,
+        body,
+        ctx.config.max_upload_body_bytes,
+        upload_limit_exceeded.clone(),
+    )
+    .await
+    {
+        Ok(_upstream) if upload_limit_exceeded.load(std::sync::atomic::Ordering::Acquire) => {
+            drop(permit);
+            warn!(
+                path = %ctx.path,
+                max_upload_body_bytes = ctx.config.max_upload_body_bytes,
+                "streaming upload exceeded configured body limit"
+            );
+            return payload_too_large_response(
+                &ctx.api_key,
+                &ctx.method,
+                &ctx.path,
+                ctx.started_at,
+            );
+        }
+        Ok(upstream) => upstream,
+        Err(error)
+            if upload_limit_exceeded.load(std::sync::atomic::Ordering::Acquire)
+                || request_error_is_upload_body_limit(&error) =>
+        {
+            drop(permit);
+            warn!(
+                path = %ctx.path,
+                max_upload_body_bytes = ctx.config.max_upload_body_bytes,
+                "streaming upload exceeded configured body limit"
+            );
+            return payload_too_large_response(
+                &ctx.api_key,
+                &ctx.method,
+                &ctx.path,
+                ctx.started_at,
+            );
+        }
+        Err(error) => {
+            drop(permit);
+            error!(error = %error, path = %ctx.path, "unbuffered upstream request failed");
+            log_bad_gateway_final_request(
+                &ctx.config,
+                &ctx,
+                "unbuffered_upstream_request_error_final",
+                Some(StatusCode::BAD_GATEWAY.as_u16()),
+                None,
+                None,
+                Some(&logger::error_chain(&error)),
+            );
+            log_proxy_request(&ctx, StatusCode::BAD_GATEWAY.as_u16(), queued, None);
+            return json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream request failed",
+                "bad_gateway",
+            );
+        }
+    };
 
     streamed_response_from_upstream(state, ctx, upstream, permit, queued).await
 }
@@ -1567,7 +1660,7 @@ async fn response_from_chat_fallback_upstream(
     response
 }
 
-async fn forward_stream_with_permit_or_retry_sse(
+pub(crate) async fn forward_stream_with_permit_or_retry_sse(
     state: Arc<AppState>,
     ctx: ProxyRequest,
     permit: RateLimitPermit,
@@ -1695,36 +1788,42 @@ pub(crate) async fn execute_upstream(ctx: &ProxyRequest) -> reqwest::Result<reqw
     );
     let builder = ctx.client.request(method, url).headers(headers);
 
-    logger::log_debug_operation(
-        &ctx.config,
-        &ctx.api_key,
-        ctx.method_str(),
-        &ctx.path,
-        "upstream_request_start",
-        format!("body_bytes={}", ctx.body.len()),
-    );
+    if ctx.config.debug_output {
+        logger::log_debug_operation(
+            &ctx.config,
+            &ctx.api_key,
+            ctx.method_str(),
+            &ctx.path,
+            "upstream_request_start",
+            format!("body_bytes={}", ctx.body.len()),
+        );
+    }
 
     match builder.body(ctx.body.clone()).send().await {
         Ok(response) => {
-            logger::log_debug_operation(
-                &ctx.config,
-                &ctx.api_key,
-                ctx.method_str(),
-                &ctx.path,
-                "upstream_response_headers",
-                format!("status={}", response.status().as_u16()),
-            );
+            if ctx.config.debug_output {
+                logger::log_debug_operation(
+                    &ctx.config,
+                    &ctx.api_key,
+                    ctx.method_str(),
+                    &ctx.path,
+                    "upstream_response_headers",
+                    format!("status={}", response.status().as_u16()),
+                );
+            }
             Ok(response)
         }
         Err(error) => {
-            logger::log_debug_operation(
-                &ctx.config,
-                &ctx.api_key,
-                ctx.method_str(),
-                &ctx.path,
-                "upstream_request_error",
-                logger::error_chain(&error),
-            );
+            if ctx.config.debug_output {
+                logger::log_debug_operation(
+                    &ctx.config,
+                    &ctx.api_key,
+                    ctx.method_str(),
+                    &ctx.path,
+                    "upstream_request_error",
+                    logger::error_chain(&error),
+                );
+            }
             Err(error)
         }
     }
@@ -1734,6 +1833,7 @@ async fn execute_unbuffered_upstream(
     ctx: &ProxyRequest,
     body: Body,
     max_upload_body_bytes: usize,
+    upload_limit_exceeded: Arc<std::sync::atomic::AtomicBool>,
 ) -> reqwest::Result<reqwest::Response> {
     let url = build_upstream_url(&ctx.config.upstream_base_url, &ctx.uri);
     let method = reqwest::Method::from_bytes(ctx.method.as_str().as_bytes())
@@ -1749,20 +1849,21 @@ async fn execute_unbuffered_upstream(
         builder = builder.header(reqwest::header::CONTENT_LENGTH, content_length);
     }
 
-    logger::log_debug_operation(
-        &ctx.config,
-        &ctx.api_key,
-        ctx.method_str(),
-        &ctx.path,
-        "unbuffered_upstream_request_start",
-        "body_stream=true",
-    );
+    if ctx.config.debug_output {
+        logger::log_debug_operation(
+            &ctx.config,
+            &ctx.api_key,
+            ctx.method_str(),
+            &ctx.path,
+            "unbuffered_upstream_request_start",
+            "body_stream=true",
+        );
+    }
 
     match builder
-        .body(reqwest::Body::wrap_stream(limited_upload_body_stream(
-            body,
-            max_upload_body_bytes,
-        )))
+        .body(reqwest::Body::wrap_stream(
+            limited_upload_body_stream_tracked(body, max_upload_body_bytes, upload_limit_exceeded),
+        ))
         .send()
         .await
     {
@@ -2028,11 +2129,11 @@ fn is_text_only_modalities(value: &Value) -> bool {
             .all(|modality| modality.as_str().is_some_and(|item| item == "text"))
 }
 
-fn status_from_u16(status: u16) -> StatusCode {
+pub(crate) fn status_from_u16(status: u16) -> StatusCode {
     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY)
 }
 
-fn io_error(error: reqwest::Error) -> std::io::Error {
+pub(crate) fn io_error(error: reqwest::Error) -> std::io::Error {
     std::io::Error::other(error)
 }
 

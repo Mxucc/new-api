@@ -11,6 +11,7 @@ mod rate_limit;
 mod responses_chat;
 mod sse_image;
 mod structured_outputs;
+mod tool_compat;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 

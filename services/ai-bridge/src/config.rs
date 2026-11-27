@@ -24,6 +24,49 @@ pub enum ImageResponseMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCompatModeConfig {
+    Auto,
+    Passthrough,
+    Flatten,
+    FunctionWrap,
+    XmlBridge,
+}
+
+impl ToolCompatModeConfig {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Passthrough => "passthrough",
+            Self::Flatten => "flatten",
+            Self::FunctionWrap => "function_wrap",
+            Self::XmlBridge => "xml_bridge",
+        }
+    }
+
+    pub fn to_runtime_mode(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Passthrough => "passthrough",
+            Self::Flatten => "flatten",
+            Self::FunctionWrap => "function_wrap",
+            Self::XmlBridge => "xml_bridge",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "passthrough" | "native" => Ok(Self::Passthrough),
+            "flatten" => Ok(Self::Flatten),
+            "function_wrap" => Ok(Self::FunctionWrap),
+            "xml_bridge" => Ok(Self::XmlBridge),
+            _ => anyhow::bail!(
+                "AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE must be one of: auto, passthrough, flatten, function_wrap, xml_bridge"
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailurePolicy {
     Off,
     Conservative,
@@ -99,6 +142,11 @@ pub(crate) const ADMIN_EDITABLE_KEYS: &[&str] = &[
     "AI_BRIDGE_STREAM_SYNTHETIC_FIRST_SPACE",
     "AI_BRIDGE_FILTER_TOOLS_BY_MODEL",
     "AI_BRIDGE_TOOL_FILTER_SCAN_LIMIT",
+    "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ENABLED",
+    "AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE",
+    "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN",
+    "AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP",
+    "AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS",
 ];
 
 #[derive(Debug, Clone)]
@@ -168,6 +216,11 @@ pub struct Config {
     pub stream_synthetic_first_space: bool,
     pub filter_tools_by_model: HashMap<String, Vec<String>>,
     pub tool_filter_scan_limit: usize,
+    pub responses_tool_compat_enabled: bool,
+    pub responses_tool_compat_mode: ToolCompatModeConfig,
+    pub responses_tool_compat_async_scan: bool,
+    pub responses_tool_compat_session_wakeup: bool,
+    pub responses_tool_compat_stream_sniff_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,6 +473,22 @@ impl Config {
 
         let tool_filter_scan_limit =
             source.parse("AI_BRIDGE_TOOL_FILTER_SCAN_LIMIT", 1024_usize)?;
+        let responses_tool_compat_enabled =
+            source.bool("AI_BRIDGE_RESPONSES_TOOL_COMPAT_ENABLED", true)?;
+        let responses_tool_compat_mode = ToolCompatModeConfig::parse(
+            &source.value_or("AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE", "auto"),
+        )?;
+        let responses_tool_compat_async_scan =
+            source.bool("AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN", true)?;
+        let responses_tool_compat_session_wakeup =
+            source.bool("AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP", true)?;
+        let responses_tool_compat_stream_sniff_ms =
+            source.parse("AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS", 1_200_u64)?;
+        if responses_tool_compat_stream_sniff_ms > 15_000 {
+            anyhow::bail!(
+                "AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS must be less than or equal to 15000"
+            );
+        }
 
         if rate_limiter_idle_ttl.is_zero() {
             anyhow::bail!("AI_BRIDGE_RATE_LIMITER_IDLE_TTL_SECS must be greater than 0");
@@ -539,6 +608,11 @@ impl Config {
             stream_synthetic_first_space,
             filter_tools_by_model,
             tool_filter_scan_limit,
+            responses_tool_compat_enabled,
+            responses_tool_compat_mode,
+            responses_tool_compat_async_scan,
+            responses_tool_compat_session_wakeup,
+            responses_tool_compat_stream_sniff_ms,
         })
     }
 }

@@ -57,6 +57,7 @@ struct AdminSnapshot {
     blacklist: crate::auth::AdminBlacklistSnapshot,
     whitelist: crate::auth::AdminWhitelistSnapshot,
     observability: crate::observability::AdminObservabilitySnapshot,
+    tool_compat: crate::tool_compat::AdminToolCompatSnapshot,
 }
 
 #[derive(Serialize)]
@@ -75,6 +76,22 @@ struct AdminRetryCooldowns {
 #[derive(Deserialize)]
 struct AdminCooldownDelete {
     id: String,
+}
+
+#[derive(Deserialize)]
+struct AdminToolModeUpsert {
+    #[serde(default)]
+    key_scope: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    model: String,
+    mode: String,
+}
+
+#[derive(Deserialize)]
+struct AdminToolModeDelete {
+    #[serde(default)]
+    id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +140,20 @@ pub(crate) fn mount_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState
             post(control::create_list_entry)
                 .put(control::update_list_entry)
                 .delete(control::delete_list_entry)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/ai-bridge/api/tool-compat/records/:id",
+            get(get_tool_compat_record),
+        )
+        .route(
+            "/ai-bridge/api/tool-compat/probe",
+            post(post_tool_compat_probe).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/ai-bridge/api/tool-compat/modes",
+            put(put_tool_compat_mode)
+                .delete(delete_tool_compat_modes)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
 }
@@ -284,8 +315,209 @@ async fn snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Res
         blacklist: state.blacklist_cache.admin_snapshot(SNAPSHOT_ENTRY_LIMIT),
         whitelist: state.whitelist_cache.admin_snapshot(SNAPSHOT_ENTRY_LIMIT),
         observability: state.observability.snapshot(SNAPSHOT_ENTRY_LIMIT),
+        tool_compat: state
+            .tool_compat
+            .admin_snapshot(&config, SNAPSHOT_ENTRY_LIMIT),
     };
     hardened(Json(payload).into_response())
+}
+
+async fn get_tool_compat_record(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let config = state.config_snapshot();
+    if let Err(error) = authenticate(&headers, &config).await {
+        return auth_error_response(error);
+    }
+
+    let Some(detail) = state.tool_compat.get_record_detail(id) else {
+        return hardened(
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": {
+                        "code": "tool_compat_record_not_found",
+                        "message": "The requested tool compatibility trace record does not exist or has rotated out."
+                    }
+                })),
+            )
+                .into_response(),
+        );
+    };
+
+    hardened(Json(detail).into_response())
+}
+
+async fn post_tool_compat_probe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<crate::tool_compat::probe::AdminToolProbeRequest>,
+) -> Response {
+    let config = state.config_snapshot();
+    if let Err(error) = authorize_mutation(&headers, &config).await {
+        return auth_error_response(error);
+    }
+
+    match crate::tool_compat::probe::execute_admin_tool_probe(&state, input).await {
+        Ok(result) => {
+            state
+                .observability
+                .record_admin("probe", "tool_compat", "success");
+            hardened(Json(result).into_response())
+        }
+        Err((status, code, message)) => {
+            state
+                .observability
+                .record_admin("probe", "tool_compat", "failed");
+            hardened(
+                (
+                    status,
+                    Json(json!({
+                        "error": {
+                            "code": code,
+                            "message": message,
+                        }
+                    })),
+                )
+                    .into_response(),
+            )
+        }
+    }
+}
+
+async fn put_tool_compat_mode(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<AdminToolModeUpsert>,
+) -> Response {
+    let config = state.config_snapshot();
+    if let Err(error) = authorize_mutation(&headers, &config).await {
+        return auth_error_response(error);
+    }
+
+    let model = input.model.trim();
+    if !crate::tool_compat::is_gpt_text_model(model) {
+        return hardened(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "code": "unsupported_tool_compat_model",
+                        "message": "Tool compatibility rules only apply to /v1/responses GPT text models (gpt-*)."
+                    }
+                })),
+            )
+                .into_response(),
+        );
+    }
+
+    let (scope, masked) = if let Some(raw_key) = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .map(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+                .unwrap_or(v)
+                .trim()
+        })
+        .filter(|v| !v.is_empty())
+    {
+        (
+            crate::auth::hash_api_key(raw_key),
+            crate::auth::mask_api_key(raw_key),
+        )
+    } else {
+        let scope_raw = input
+            .key_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("*");
+        if scope_raw == "*" || scope_raw.eq_ignore_ascii_case("all") {
+            ("*".to_owned(), "全部 Key (*)".to_owned())
+        } else if (scope_raw.len() == 16 || scope_raw.len() == 64)
+            && scope_raw.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let fp = scope_raw[..16].to_ascii_lowercase();
+            (fp.clone(), format!("fp:{fp}"))
+        } else {
+            return hardened(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": {
+                            "code": "invalid_tool_compat_scope",
+                            "message": "Key scope must be '*' or a valid 16/64-character hex fingerprint."
+                        }
+                    })),
+                )
+                    .into_response(),
+            );
+        }
+    };
+
+    let mode_norm = input.mode.trim().to_ascii_lowercase();
+    if mode_norm == "auto" {
+        let entry_id = crate::tool_compat::ToolCompatState::entry_key(&scope, model);
+        let cleared = state.tool_compat.clear_mode(Some(&entry_id));
+        state
+            .observability
+            .record_admin("clear", "tool_compat_mode", "success");
+        return hardened(
+            Json(json!({ "ok": true, "result": "cleared", "cleared": cleared })).into_response(),
+        );
+    }
+
+    if !matches!(
+        mode_norm.as_str(),
+        "passthrough" | "flatten" | "function_wrap" | "xml_bridge"
+    ) {
+        return hardened(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "code": "invalid_tool_compat_mode",
+                        "message": "Mode must be auto, passthrough, flatten, function_wrap, or xml_bridge."
+                    }
+                })),
+            )
+                .into_response(),
+        );
+    }
+
+    state.tool_compat.record_learned_mode(
+        &scope,
+        &masked,
+        model,
+        &mode_norm,
+        "manual",
+        "管理员手动指定兼容模式",
+    );
+    state
+        .observability
+        .record_admin("upsert", "tool_compat_mode", "success");
+    hardened(Json(json!({ "ok": true, "result": "saved" })).into_response())
+}
+
+async fn delete_tool_compat_modes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<AdminToolModeDelete>,
+) -> Response {
+    let config = state.config_snapshot();
+    if let Err(error) = authorize_mutation(&headers, &config).await {
+        return auth_error_response(error);
+    }
+
+    let cleared = state.tool_compat.clear_mode(input.id.as_deref());
+    state
+        .observability
+        .record_admin("clear", "tool_compat_modes", "success");
+    hardened(Json(json!({ "ok": true, "cleared": cleared })).into_response())
 }
 
 fn unix_time_millis() -> u64 {

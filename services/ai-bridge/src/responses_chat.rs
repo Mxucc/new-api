@@ -15,21 +15,31 @@ pub(crate) fn is_responses_create_endpoint(method: &Method, path: &str) -> bool 
 }
 
 pub(crate) fn uses_image_generation_tool(body: &Bytes) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(|tools| tools.iter().any(tool_is_image_generation))
-        })
-        .unwrap_or(false)
-}
+    // 快速路径：绝大多数文本请求不包含 image_generation 工具，先做 SIMD 子串过滤避免全量 JSON DOM 分配
+    if memchr::memmem::find(body, b"image_generation").is_none() {
+        return false;
+    }
 
-fn tool_is_image_generation(tool: &Value) -> bool {
-    tool.get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|tool_type| tool_type == "image_generation")
+    #[derive(serde::Deserialize)]
+    struct MinimalToolEntry<'a> {
+        #[serde(default, borrow, rename = "type")]
+        tool_type: Option<std::borrow::Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MinimalToolsEnvelope<'a> {
+        #[serde(default, borrow)]
+        tools: Option<Vec<MinimalToolEntry<'a>>>,
+    }
+
+    serde_json::from_slice::<MinimalToolsEnvelope<'_>>(body)
+        .ok()
+        .and_then(|envelope| envelope.tools)
+        .is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool.tool_type.as_deref() == Some("image_generation"))
+        })
 }
 
 pub(crate) fn chat_completions_uri_from_responses_uri(uri: &Uri) -> Uri {

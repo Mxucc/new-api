@@ -68,6 +68,7 @@ struct AdminPolicyState {
     upstream_error_cooldown_enabled: bool,
     upstream_502_cooldown_enabled: bool,
     stream_event_stall_retry_enabled: bool,
+    responses_tool_compat_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -467,6 +468,7 @@ fn control_snapshot(state: &AppState) -> Result<AdminControlSnapshot> {
             upstream_error_cooldown_enabled: config.upstream_error_cooldown_enabled,
             upstream_502_cooldown_enabled: config.upstream_502_cooldown_enabled,
             stream_event_stall_retry_enabled: config.stream_event_stall_retry_enabled,
+            responses_tool_compat_enabled: config.responses_tool_compat_enabled,
         },
         files: vec![
             inspect_file(
@@ -655,6 +657,13 @@ struct FieldMeta {
 const BOOL_OPTIONS: &[&str] = &["true", "false"];
 const IMAGE_OPTIONS: &[&str] = &["auto", "json", "sse"];
 const AUTH_FAILURE_POLICY_OPTIONS: &[&str] = &["off", "conservative", "balanced", "strict"];
+const TOOL_COMPAT_MODE_OPTIONS: &[&str] = &[
+    "auto",
+    "passthrough",
+    "flatten",
+    "function_wrap",
+    "xml_bridge",
+];
 const FIELD_META: &[FieldMeta] = &[
     field(
         "AI_BRIDGE_UPSTREAM_BASE_URL",
@@ -980,6 +989,51 @@ const FIELD_META: &[FieldMeta] = &[
         Some(16_777_216),
         &[],
     ),
+    field(
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ENABLED",
+        "Responses GPT 工具桥兼容",
+        "工具",
+        "boolean",
+        None,
+        None,
+        BOOL_OPTIONS,
+    ),
+    field(
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE",
+        "Responses 工具兼容模式",
+        "工具",
+        "select",
+        None,
+        None,
+        TOOL_COMPAT_MODE_OPTIONS,
+    ),
+    field(
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN",
+        "未知模型异步工具扫描",
+        "工具",
+        "boolean",
+        None,
+        None,
+        BOOL_OPTIONS,
+    ),
+    field(
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP",
+        "拒答会话自动唤醒清洗",
+        "工具",
+        "boolean",
+        None,
+        None,
+        BOOL_OPTIONS,
+    ),
+    field(
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS",
+        "流式拒答前瞻窗口（毫秒）",
+        "工具",
+        "number",
+        Some(0),
+        Some(15_000),
+        &[],
+    ),
 ];
 
 const fn field(
@@ -1092,6 +1146,21 @@ fn config_value(config: &Config, key: &str) -> String {
             serde_json::to_string(&config.filter_tools_by_model).unwrap_or_else(|_| "{}".to_owned())
         }
         "AI_BRIDGE_TOOL_FILTER_SCAN_LIMIT" => config.tool_filter_scan_limit.to_string(),
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ENABLED" => {
+            config.responses_tool_compat_enabled.to_string()
+        }
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE" => {
+            config.responses_tool_compat_mode.as_str().to_owned()
+        }
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN" => {
+            config.responses_tool_compat_async_scan.to_string()
+        }
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP" => {
+            config.responses_tool_compat_session_wakeup.to_string()
+        }
+        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS" => {
+            config.responses_tool_compat_stream_sniff_ms.to_string()
+        }
         _ => String::new(),
     }
 }
