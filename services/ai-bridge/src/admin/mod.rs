@@ -615,11 +615,23 @@ async fn authenticate_new_api_token(
     })
 }
 
+/// CSRF binding only protects ambient cookie credentials. A Bearer token is
+/// handed over explicitly by the caller's own code, so a cross-site page cannot
+/// ride it; demanding a cookie there would lock out the dashboard console,
+/// which authenticates with the session access token and holds no ai-bridge
+/// cookie.
+fn needs_csrf_binding(headers: &HeaderMap) -> bool {
+    bearer_token(headers).is_none()
+}
+
 async fn authorize_mutation(
     headers: &HeaderMap,
     config: &Config,
 ) -> Result<session::AdminUser, AdminAuthError> {
     let user = authenticate(headers, config).await?;
+    if !needs_csrf_binding(headers) {
+        return Ok(user);
+    }
     if headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
@@ -943,5 +955,24 @@ mod tests {
 
         assert_eq!(external_auth_cookie(&headers), Some("dashboard.jwt"));
         assert_eq!(auth_cookie(&headers), Some("dashboard.jwt"));
+    }
+
+    #[test]
+    fn bearer_mutations_do_not_need_a_cookie_csrf_binding() {
+        // The dashboard console authenticates with the session access token and
+        // has no ai-bridge cookie; requiring one there returned 401 for every
+        // write (probe, config save, cooldown clear).
+        let bearer_only = HeaderMap::from_iter([(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer dashboard.jwt"),
+        )]);
+        assert!(!needs_csrf_binding(&bearer_only));
+
+        let cookie_only = HeaderMap::from_iter([(
+            header::COOKIE,
+            HeaderValue::from_static("new_api_external_auth=dashboard.jwt"),
+        )]);
+        assert!(needs_csrf_binding(&cookie_only));
+        assert!(needs_csrf_binding(&HeaderMap::new()));
     }
 }
