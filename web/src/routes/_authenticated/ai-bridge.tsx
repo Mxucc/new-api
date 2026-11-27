@@ -17,18 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
-import z from 'zod'
 
 import { AiBridgeConsole } from '@/features/ai-bridge'
+import { aiBridgeSearchSchema } from '@/features/ai-bridge/search'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
-
-const aiBridgeSearchSchema = z.object({
-  tab: z
-    .enum(['overview', 'cooldowns', 'access', 'config', 'logs'])
-    .optional()
-    .catch(undefined),
-})
 
 export const Route = createFileRoute('/_authenticated/ai-bridge')({
   beforeLoad: () => {

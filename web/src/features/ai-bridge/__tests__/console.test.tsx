@@ -24,7 +24,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
+import { AI_BRIDGE_TAB_VALUES } from '../constants'
 import { AiBridgeConsole } from '../index'
+import { aiBridgeSearchSchema } from '../search'
 import type {
   AiBridgeControl,
   AiBridgeIdentity,
@@ -220,10 +222,15 @@ function mockReads(options: ReadOptions = {}) {
           summary: snap.tool_compat?.recent_records[0],
           request_headers: { authorization: '[REDACTED]' },
           client_request: { model: 'gpt-5.4', input: 'run pwd' },
-          upstream_request: { model: 'gpt-5.4', instructions: '<client_tool_call>' },
+          upstream_request: {
+            model: 'gpt-5.4',
+            instructions: '<client_tool_call>',
+          },
           upstream_raw: 'event: response.completed\ndata: {}\n\n',
           bridged_response: { id: 'resp_42', status: 'completed' },
-          tool_calls: [{ type: 'custom_tool_call', name: 'exec', payload: 'pwd && ls' }],
+          tool_calls: [
+            { type: 'custom_tool_call', name: 'exec', payload: 'pwd && ls' },
+          ],
           assistant_text: '',
         },
       })
@@ -436,7 +443,13 @@ describe('ai-bridge console', () => {
             note: 'XML bridge verified',
           },
         ],
-        tool_calls: [{ type: 'custom_tool_call', name: 'exec', payload: 'echo AIBRIDGE_EXEC_OK' }],
+        tool_calls: [
+          {
+            type: 'custom_tool_call',
+            name: 'exec',
+            payload: 'echo AIBRIDGE_EXEC_OK',
+          },
+        ],
         assistant_text: '',
         turn2_assistant_text: null,
         detail: '2-stage streaming probe succeeded with xml_bridge',
@@ -491,5 +504,32 @@ describe('ai-bridge console', () => {
     expect(
       await within(dialog).findByText(/"authorization": "\[REDACTED\]"/)
     ).toBeVisible()
+  })
+
+  it('keeps every console tab reachable from the route search', () => {
+    for (const tab of AI_BRIDGE_TAB_VALUES) {
+      expect(aiBridgeSearchSchema.parse({ tab })).toEqual({ tab })
+    }
+    expect(aiBridgeSearchSchema.parse({ tab: 'unknown-tab' })).toEqual({
+      tab: undefined,
+    })
+  })
+
+  it('switches to the clicked tab instead of staying on overview', async () => {
+    const user = userEvent.setup()
+    mockReads()
+
+    renderConsole()
+
+    const trigger = await screen.findByRole('tab', {
+      name: 'Tool Compatibility',
+    })
+    await user.click(trigger)
+
+    expect(router.navigate).toHaveBeenCalledTimes(1)
+    const call = router.navigate.mock.calls[0][0] as {
+      search: (previous: Record<string, unknown>) => Record<string, unknown>
+    }
+    expect(call.search({ tab: 'overview' })).toEqual({ tab: 'tools' })
   })
 })

@@ -28,18 +28,36 @@ import {
 
 import type { AiBridgeCooldownKind, AiBridgeTab } from './types'
 
-export const AI_BRIDGE_TABS: {
-  value: AiBridgeTab
-  label: string
-  icon: LucideIcon
-}[] = [
-  { value: 'overview', label: 'Overview', icon: Activity },
-  { value: 'tools', label: 'Tool Compatibility', icon: Wrench },
-  { value: 'cooldowns', label: 'Cooldowns', icon: TimerReset },
-  { value: 'access', label: 'Access Lists', icon: ShieldCheck },
-  { value: 'config', label: 'Configuration', icon: Settings },
-  { value: 'logs', label: 'Logs', icon: ScrollText },
-]
+/**
+ * The console tabs. This list is the single source of truth: the route search
+ * schema is built from `AI_BRIDGE_TAB_VALUES`, so a tab that renders can never
+ * be rejected by the URL and silently fall back to Overview.
+ */
+export const AI_BRIDGE_TAB_VALUES = [
+  'overview',
+  'tools',
+  'cooldowns',
+  'access',
+  'config',
+  'logs',
+] as const satisfies readonly AiBridgeTab[]
+
+const AI_BRIDGE_TAB_META: Record<
+  AiBridgeTab,
+  { label: string; icon: LucideIcon }
+> = {
+  overview: { label: 'Overview', icon: Activity },
+  tools: { label: 'Tool Compatibility', icon: Wrench },
+  cooldowns: { label: 'Cooldowns', icon: TimerReset },
+  access: { label: 'Access Lists', icon: ShieldCheck },
+  config: { label: 'Configuration', icon: Settings },
+  logs: { label: 'Logs', icon: ScrollText },
+}
+
+export const AI_BRIDGE_TABS = AI_BRIDGE_TAB_VALUES.map((value) => ({
+  value,
+  ...AI_BRIDGE_TAB_META[value],
+}))
 
 export const DEFAULT_AI_BRIDGE_TAB: AiBridgeTab = 'overview'
 
