@@ -447,8 +447,9 @@ async fn admin_tool_compat_endpoints_enforce_csrf_and_manage_modes_and_probe() {
     let admin_self_clone = admin_self.clone();
     let probe_ok_clone = probe_native_ok.clone();
     let server = std::thread::spawn(move || {
-        // Serve up to 6 requests dynamically based on path
-        for _ in 0..6 {
+        // Serve 5 upstream requests: 4 live /api/user/self checks for write mutations
+        // + 1 /v1/responses probe call (step 5 GET hits the short-TTL positive auth cache).
+        for _ in 0..5 {
             let (mut stream, _) = listener.accept().unwrap();
             let cap = read_captured_request(&mut stream);
             if cap.head.starts_with("GET /api/user/self") {

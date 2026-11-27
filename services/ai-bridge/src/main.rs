@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
         spawn_config_reload_task(app_state.clone(), interval);
     }
 
-    let app = admin::mount_routes(mount_protocol_routes(Router::new())).with_state(app_state);
+    let app = admin::mount_routes(mount_protocol_routes(Router::new())).with_state(app_state.clone());
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     info!(
@@ -65,6 +65,17 @@ async fn main() -> Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal(auto_restart_interval))
     .await?;
+
+    if !app_state
+        .forensic_writer
+        .flush_with_timeout(Duration::from_secs(5))
+        .await
+    {
+        warn!(
+            event = "forensic_writer_shutdown_flush_timeout",
+            "timed out waiting for pending forensic records to flush during shutdown"
+        );
+    }
 
     Ok(())
 }

@@ -158,16 +158,35 @@ fn is_upload_like_path(path: &str) -> bool {
         .any(|&upload_path| path == upload_path || path.starts_with(&format!("{}/", upload_path)))
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let ned = needle.as_bytes();
+    if ned.is_empty() {
+        return true;
+    }
+    if hay.len() < ned.len() {
+        return false;
+    }
+    hay.windows(ned.len())
+        .any(|window| window.eq_ignore_ascii_case(ned))
+}
+
+#[inline]
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 fn has_upload_like_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(|content_type| {
-            let content_type = content_type.to_ascii_lowercase();
-            content_type.contains("multipart/form-data")
-                || content_type.contains("application/octet-stream")
+        .is_some_and(|content_type| {
+            contains_ignore_ascii_case(content_type, "multipart/form-data")
+                || contains_ignore_ascii_case(content_type, "application/octet-stream")
         })
-        .unwrap_or(false)
 }
 
 pub(super) fn request_content_length(headers: &HeaderMap) -> Option<u64> {
@@ -301,8 +320,7 @@ pub(super) fn header_contains(headers: &HeaderMap, name: HeaderName, needle: &st
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_ascii_lowercase().contains(needle))
-        .unwrap_or(false)
+        .is_some_and(|value| contains_ignore_ascii_case(value, needle))
 }
 
 pub(crate) fn build_upstream_url(base_url: &Url, uri: &Uri) -> Url {
@@ -311,8 +329,10 @@ pub(crate) fn build_upstream_url(base_url: &Url, uri: &Uri) -> Url {
         .path_and_query()
         .map(|value| value.as_str())
         .unwrap_or_else(|| uri.path());
-    Url::parse(&format!("{base}{path_and_query}"))
-        .expect("base URL and request URI should form a valid upstream URL")
+    let mut buf = String::with_capacity(base.len() + path_and_query.len());
+    buf.push_str(base);
+    buf.push_str(path_and_query);
+    Url::parse(&buf).expect("base URL and request URI should form a valid upstream URL")
 }
 
 fn should_skip_request_header(
@@ -320,19 +340,14 @@ fn should_skip_request_header(
     internal_prefix: &str,
     connection_headers: &[HeaderName],
 ) -> bool {
-    let name = name.as_str();
-    is_hop_by_hop_header(name)
-        || connection_headers
-            .iter()
-            .any(|connection_header| connection_header.as_str().eq_ignore_ascii_case(name))
-        || name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("forwarded")
-        || name.eq_ignore_ascii_case("x-forwarded-for")
-        || name.eq_ignore_ascii_case("x-real-ip")
-        || name
-            .to_ascii_lowercase()
-            .starts_with(&internal_prefix.to_ascii_lowercase())
+    let name_str = name.as_str();
+    is_hop_by_hop_header(name_str)
+        || connection_headers.contains(name)
+        || matches!(
+            name_str,
+            "host" | "content-length" | "forwarded" | "x-forwarded-for" | "x-real-ip"
+        )
+        || (!internal_prefix.is_empty() && starts_with_ignore_ascii_case(name_str, internal_prefix))
 }
 
 pub(crate) fn upstream_request_headers(
@@ -340,7 +355,7 @@ pub(crate) fn upstream_request_headers(
     internal_header_prefix: &str,
     client_ip: IpAddr,
 ) -> HeaderMap {
-    let mut forwarded = HeaderMap::new();
+    let mut forwarded = HeaderMap::with_capacity(headers.len() + 2);
     let connection_headers = connection_header_names(headers);
     for (name, value) in headers.iter() {
         if should_skip_request_header(name, internal_header_prefix, &connection_headers) {
@@ -353,29 +368,18 @@ pub(crate) fn upstream_request_headers(
 }
 
 fn set_client_ip_forwarding_headers(headers: &mut HeaderMap, client_ip: IpAddr) {
-    let client_ip = client_ip.to_string();
+    let value = HeaderValue::from_str(&client_ip.to_string())
+        .expect("IP address strings are valid headers");
 
-    headers.insert(
-        "x-forwarded-for",
-        HeaderValue::from_str(&client_ip).expect("IP address strings are valid headers"),
-    );
-    headers.insert(
-        "x-real-ip",
-        HeaderValue::from_str(&client_ip).expect("IP address strings are valid headers"),
-    );
+    headers.insert(HeaderName::from_static("x-forwarded-for"), value.clone());
+    headers.insert(HeaderName::from_static("x-real-ip"), value);
 }
 
 pub(crate) fn filtered_response_headers(headers: &reqwest::header::HeaderMap) -> HeaderMap {
-    let mut filtered = HeaderMap::new();
+    let mut filtered = HeaderMap::with_capacity(headers.len());
     let connection_headers = connection_header_names(headers);
     for (name, value) in headers.iter() {
-        if is_hop_by_hop_header(name.as_str())
-            || connection_headers.iter().any(|connection_header| {
-                connection_header
-                    .as_str()
-                    .eq_ignore_ascii_case(name.as_str())
-            })
-        {
+        if is_hop_by_hop_header(name.as_str()) || connection_headers.contains(name) {
             continue;
         }
         filtered.append(name, value.clone());
@@ -384,6 +388,9 @@ pub(crate) fn filtered_response_headers(headers: &reqwest::header::HeaderMap) ->
 }
 
 fn connection_header_names(headers: &HeaderMap) -> Vec<HeaderName> {
+    if !headers.contains_key(header::CONNECTION) {
+        return Vec::new();
+    }
     headers
         .get_all(header::CONNECTION)
         .iter()
@@ -395,7 +402,7 @@ fn connection_header_names(headers: &HeaderMap) -> Vec<HeaderName> {
 
 fn is_hop_by_hop_header(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name,
         "connection"
             | "keep-alive"
             | "proxy-authenticate"
@@ -404,7 +411,19 @@ fn is_hop_by_hop_header(name: &str) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
-    )
+    ) || (name.bytes().any(|b| b.is_ascii_uppercase())
+        && [
+            "connection",
+            "keep-alive",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+        ]
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate)))
 }
 
 pub(crate) fn json_error_response(status: StatusCode, error: &str, code: &str) -> Response<Body> {

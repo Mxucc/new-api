@@ -435,7 +435,7 @@ async fn cyber_policy_whitelist_file_recheck_prevents_blacklist_when_cache_misse
     assert!(!ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key));
     std::fs::write(&whitelist_file, "sk-test\n").unwrap();
 
-    let action = block_cyber_policy_key(&ctx);
+    let action = block_cyber_policy_key(&ctx).await;
 
     assert_eq!(action, CyberPolicyAction::WhitelistLog);
     ctx.forensic_writer.flush().await;
@@ -667,15 +667,15 @@ async fn cyber_policy_blacklists_client_ip_after_three_confirmed_black_log_recor
         .insert(header::AUTHORIZATION, "Bearer sk-third".parse().unwrap());
     third.api_key = ApiKeyInfo::from_headers(&third.headers);
 
-    block_cyber_policy_key(&first);
+    block_cyber_policy_key(&first).await;
     forensic_writer.flush().await;
     assert!(!ip_blacklist_file.exists());
 
-    block_cyber_policy_key(&second);
+    block_cyber_policy_key(&second).await;
     forensic_writer.flush().await;
     assert!(!ip_blacklist_file.exists());
 
-    block_cyber_policy_key(&third);
+    block_cyber_policy_key(&third).await;
     forensic_writer.flush().await;
 
     assert_eq!(

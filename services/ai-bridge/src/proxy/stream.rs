@@ -28,6 +28,7 @@ use super::{
         buffered_upstream_response_has_cyber_policy_error, classify_upstream_response_for_retry,
         final_upstream_error_should_passthrough, retry_plan_for_upstream_request_error,
     },
+    spawn_cyber_policy_background_check,
     sse::{
         CyberPolicyJsonInspector, CyberPolicySseInspector, SseEventBuffer, SseStreamStep,
         done_bytes, execute_upstream_retrying_stream_reconnect, heartbeat_bytes,
@@ -39,7 +40,7 @@ use super::{
     status_from_u16, stream_event_stall_timeout_for_request, synthetic_first_space_event,
 };
 
-pub(crate) fn response_from_upstream(
+pub(crate) async fn response_from_upstream(
     state: &AppState,
     config: &Config,
     ctx: ProxyRequest,
@@ -55,7 +56,7 @@ pub(crate) fn response_from_upstream(
         &upstream.body,
     );
     if buffered_upstream_response_has_cyber_policy_error(&upstream) {
-        let action = block_cyber_policy_key(&ctx);
+        let action = block_cyber_policy_key(&ctx).await;
         match action {
             CyberPolicyAction::WhitelistLog | CyberPolicyAction::PassThrough => {
                 log_proxy_request(
@@ -179,17 +180,7 @@ pub(crate) async fn process_sse_stream_with_stall_retry(
                                 .iter()
                                 .any(|frame| sse_frame_has_cyber_policy_error(frame))
                             {
-                                let ctx_clone = ctx.clone();
-                                tokio::spawn(async move {
-                                    let action = block_cyber_policy_key(&ctx_clone);
-                                    if matches!(action, CyberPolicyAction::Block) {
-                                        warn!(
-                                            event = "cyber_policy_detected_async",
-                                            api_key_masked = ctx_clone.api_key.masked(),
-                                            "cyber_policy detected in background, blacklisted for future requests"
-                                        );
-                                    }
-                                });
+                                spawn_cyber_policy_background_check(ctx);
                             }
 
                             if has_progress {
@@ -202,17 +193,7 @@ pub(crate) async fn process_sse_stream_with_stall_retry(
                                 yield remaining.clone();
 
                                 if sse_frame_has_cyber_policy_error(&remaining) {
-                                    let ctx_clone = ctx.clone();
-                                    tokio::spawn(async move {
-                                        let action = block_cyber_policy_key(&ctx_clone);
-                                        if matches!(action, CyberPolicyAction::Block) {
-                                            warn!(
-                                                event = "cyber_policy_detected_async",
-                                                api_key_masked = ctx_clone.api_key.masked(),
-                                                "cyber_policy detected in background, blacklisted for future requests"
-                                            );
-                                        }
-                                    });
+                                    spawn_cyber_policy_background_check(ctx);
                                 }
                             }
                             ended_before_progress = true;
@@ -239,17 +220,7 @@ pub(crate) async fn process_sse_stream_with_stall_retry(
 
                             // 后台异步检测
                             if inspection.detected {
-                                let ctx_clone = ctx.clone();
-                                tokio::spawn(async move {
-                                    let action = block_cyber_policy_key(&ctx_clone);
-                                    if matches!(action, CyberPolicyAction::Block) {
-                                        warn!(
-                                            event = "cyber_policy_detected_async",
-                                            api_key_masked = ctx_clone.api_key.masked(),
-                                            "cyber_policy detected in background, blacklisted for future requests"
-                                        );
-                                    }
-                                });
+                                spawn_cyber_policy_background_check(ctx);
                             }
                         }
 
@@ -259,17 +230,7 @@ pub(crate) async fn process_sse_stream_with_stall_retry(
                             yield frame.clone();
                         }
                         if inspection.detected {
-                            let ctx_clone = ctx.clone();
-                            tokio::spawn(async move {
-                                let action = block_cyber_policy_key(&ctx_clone);
-                                if matches!(action, CyberPolicyAction::Block) {
-                                    warn!(
-                                        event = "cyber_policy_detected_async",
-                                        api_key_masked = ctx_clone.api_key.masked(),
-                                        "cyber_policy detected in background, blacklisted for future requests"
-                                    );
-                                }
-                            });
+                            spawn_cyber_policy_background_check(ctx);
                         }
                         break;
                 }
@@ -298,7 +259,7 @@ pub(crate) async fn process_sse_stream_with_stall_retry(
                     let upstream_status = next_upstream.status().as_u16();
                     let body = next_upstream.bytes().await.map_err(io_error)?;
                     if body_has_cyber_policy_error(&body) {
-                        match block_cyber_policy_key(ctx) {
+                        match block_cyber_policy_key(ctx).await {
                             CyberPolicyAction::WhitelistLog | CyberPolicyAction::PassThrough => {
                                 let payload = json!({
                                     "upstream_status": upstream_status,
@@ -337,17 +298,7 @@ pub(crate) async fn process_sse_stream_with_stall_retry(
 
                 // 后台异步检测
                 if inspection.detected {
-                    let ctx_clone = ctx.clone();
-                    tokio::spawn(async move {
-                        let action = block_cyber_policy_key(&ctx_clone);
-                        if matches!(action, CyberPolicyAction::Block) {
-                            warn!(
-                                event = "cyber_policy_detected_async",
-                                api_key_masked = ctx_clone.api_key.masked(),
-                                "cyber_policy detected in background, blacklisted for future requests"
-                            );
-                        }
-                    });
+                    spawn_cyber_policy_background_check(ctx);
                 }
             }
 
@@ -356,17 +307,7 @@ pub(crate) async fn process_sse_stream_with_stall_retry(
                 yield frame.clone();
             }
             if inspection.detected {
-                let ctx_clone = ctx.clone();
-                tokio::spawn(async move {
-                    let action = block_cyber_policy_key(&ctx_clone);
-                    if matches!(action, CyberPolicyAction::Block) {
-                        warn!(
-                            event = "cyber_policy_detected_async",
-                            api_key_masked = ctx_clone.api_key.masked(),
-                            "cyber_policy detected in background, blacklisted for future requests"
-                        );
-                    }
-                });
+                spawn_cyber_policy_background_check(ctx);
             }
         }
     }
@@ -471,7 +412,7 @@ pub(super) async fn streamed_response_from_upstream(
         let body_clone = body.clone();
         tokio::spawn(async move {
             if body_has_cyber_policy_error(&body_clone) {
-                let action = block_cyber_policy_key(&ctx_clone);
+                let action = block_cyber_policy_key(&ctx_clone).await;
                 if matches!(action, CyberPolicyAction::Block) {
                     warn!(
                         event = "cyber_policy_detected_async_json",
@@ -857,7 +798,7 @@ pub(super) fn stream_response_with_initial_frame(
                                             body_chunks.push(chunk);
                                         }
                                         if detected {
-                                            let action = block_cyber_policy_key(&ctx);
+                                            let action = block_cyber_policy_key(&ctx).await;
                                             let should_stop = matches!(action, CyberPolicyAction::Block);
                                             cyber_policy_action = Some(action);
                                             if should_stop {
@@ -890,10 +831,13 @@ pub(super) fn stream_response_with_initial_frame(
                             &upstream_headers,
                             &body,
                         );
-                        let cyber_policy_action = cyber_policy_action.or_else(|| {
-                            (inspector.finish() || body_has_cyber_policy_error(&body))
-                                .then(|| block_cyber_policy_key(&ctx))
-                        });
+                        let cyber_policy_action = match cyber_policy_action {
+                            Some(action) => Some(action),
+                            None if inspector.finish() || body_has_cyber_policy_error(&body) => {
+                                Some(block_cyber_policy_key(&ctx).await)
+                            }
+                            None => None,
+                        };
                         if let Some(action) = cyber_policy_action {
                             match action {
                                 CyberPolicyAction::WhitelistLog | CyberPolicyAction::PassThrough => {
@@ -936,7 +880,7 @@ pub(super) fn stream_response_with_initial_frame(
                 );
                 log_proxy_request(&ctx, StatusCode::OK.as_u16(), queued, Some(upstream_status));
                 if body_has_cyber_policy_error(&upstream.body) {
-                    match block_cyber_policy_key(&ctx) {
+                    match block_cyber_policy_key(&ctx).await {
                         CyberPolicyAction::WhitelistLog | CyberPolicyAction::PassThrough => {
                             let payload = json!({
                                 "upstream_status": upstream_status,

@@ -1,4 +1,30 @@
+# Build artifacts
 /target
+
+# OS metadata
 .DS_Store
 **/.DS_Store
+
+# Environment & private runtime overrides
+.env
+.env.*
+!.env.example
+admin-config.env
+
+# Runtime blacklists, whitelists, and forensic logs
+black.txt
+black_ip
+white.txt
+while.txt
+black_log
+white_log.txt
+/log/
+
+# Local development & agent scratch directories
 .claude/settings.local.json
+/.codex-tasks/
+/.mindfs/
+/.playwright-cli/
+/.rtk/
+/new-api/
+/output/

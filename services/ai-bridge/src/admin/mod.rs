@@ -3,7 +3,7 @@ mod session;
 
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -15,22 +15,99 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 
 use crate::{config::Config, proxy::AppState};
 
 const ADMIN_ROOT: &str = "/ai-bridge";
 const EXTERNAL_AUTH_COOKIE: &str = "new_api_external_auth";
 const MAX_EXTERNAL_AUTH_AGE_SECONDS: i64 = 15 * 60;
+const ADMIN_AUTH_CACHE_TTL_MS: u64 = 15_000;
+const ADMIN_AUTH_CACHE_MAX_ENTRIES: usize = 256;
 const SNAPSHOT_ENTRY_LIMIT: usize = 500;
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; base-uri 'none'; connect-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; form-action 'none'; frame-ancestors 'none'";
 const INDEX_HTML: &str = include_str!("index.html");
 const ADMIN_CSS: &str = include_str!("admin.css");
 const ADMIN_JS: &str = include_str!("admin.js");
 const FAVICON_SVG: &str = include_str!("favicon.svg");
+
+#[derive(Debug, Clone)]
+struct CachedAdminUser {
+    user: session::AdminUser,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct AdminAuthState {
+    client: reqwest::Client,
+    cache: DashMap<[u8; 32], CachedAdminUser>,
+}
+
+impl AdminAuthState {
+    pub(crate) fn new() -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .build()
+            .map_err(|error| anyhow::anyhow!("failed to build admin HTTP client: {error}"))?;
+        Ok(Self {
+            client,
+            cache: DashMap::new(),
+        })
+    }
+
+    fn cache_key(upstream_base_url: &url::Url, token: &str) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(upstream_base_url.as_str().as_bytes());
+        hasher.update([0]);
+        hasher.update(token.as_bytes());
+        hasher.finalize().into()
+    }
+
+    fn get_cached(&self, key: &[u8; 32], now_ms: u64) -> Option<session::AdminUser> {
+        if let Some(entry) = self.cache.get(key) {
+            if entry.expires_at_ms > now_ms {
+                return Some(entry.user.clone());
+            }
+            drop(entry);
+            self.cache.remove(key);
+        }
+        None
+    }
+
+    fn put_cached(&self, key: [u8; 32], user: session::AdminUser, now_ms: u64) {
+        if self.cache.len() >= ADMIN_AUTH_CACHE_MAX_ENTRIES {
+            self.cache.retain(|_, v| v.expires_at_ms > now_ms);
+            if self.cache.len() >= ADMIN_AUTH_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .cache
+                    .iter()
+                    .min_by_key(|entry| entry.value().expires_at_ms)
+                    .map(|entry| *entry.key())
+            {
+                self.cache.remove(&oldest_key);
+            }
+        }
+        self.cache.insert(
+            key,
+            CachedAdminUser {
+                user,
+                expires_at_ms: now_ms.saturating_add(ADMIN_AUTH_CACHE_TTL_MS),
+            },
+        );
+    }
+
+    fn evict(&self, key: &[u8; 32]) {
+        self.cache.remove(key);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdminAuthError {
@@ -165,7 +242,7 @@ async fn clear_cooldown(
     Json(input): Json<AdminCooldownDelete>,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authorize_mutation(&headers, &config).await {
+    if let Err(error) = authorize_mutation(&state, &headers, &config).await {
         return auth_error_response(error);
     }
 
@@ -238,7 +315,7 @@ async fn clear_cooldown(
 
 async fn index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let config = state.config_snapshot();
-    match authenticate(&headers, &config).await {
+    match authenticate(&state, &headers, &config).await {
         Ok(_) => hardened(Html(INDEX_HTML).into_response()),
         Err(AdminAuthError::Unauthorized) => redirect_or_error(&config),
         Err(error) => auth_error_response(error),
@@ -264,7 +341,7 @@ async fn protected_asset(
     content: &'static str,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authenticate(headers, &config).await {
+    if let Err(error) = authenticate(state, headers, &config).await {
         return auth_error_response(error);
     }
     let mut response = Response::new(Body::from(content));
@@ -276,7 +353,7 @@ async fn protected_asset(
 
 async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let config = state.config_snapshot();
-    match authenticate(&headers, &config).await {
+    match authenticate(&state, &headers, &config).await {
         Ok(user) => hardened(
             Json(AdminIdentity {
                 id: user.id,
@@ -292,7 +369,7 @@ async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response 
 
 async fn snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authenticate(&headers, &config).await {
+    if let Err(error) = authenticate(&state, &headers, &config).await {
         return auth_error_response(error);
     }
 
@@ -328,7 +405,7 @@ async fn get_tool_compat_record(
     headers: HeaderMap,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authenticate(&headers, &config).await {
+    if let Err(error) = authenticate(&state, &headers, &config).await {
         return auth_error_response(error);
     }
 
@@ -356,7 +433,7 @@ async fn post_tool_compat_probe(
     Json(input): Json<crate::tool_compat::probe::AdminToolProbeRequest>,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authorize_mutation(&headers, &config).await {
+    if let Err(error) = authorize_mutation(&state, &headers, &config).await {
         return auth_error_response(error);
     }
 
@@ -393,7 +470,7 @@ async fn put_tool_compat_mode(
     Json(input): Json<AdminToolModeUpsert>,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authorize_mutation(&headers, &config).await {
+    if let Err(error) = authorize_mutation(&state, &headers, &config).await {
         return auth_error_response(error);
     }
 
@@ -509,7 +586,7 @@ async fn delete_tool_compat_modes(
     Json(input): Json<AdminToolModeDelete>,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authorize_mutation(&headers, &config).await {
+    if let Err(error) = authorize_mutation(&state, &headers, &config).await {
         return auth_error_response(error);
     }
 
@@ -539,7 +616,7 @@ async fn exchange_external_auth(
     let Some(max_age) = access_token_max_age(token) else {
         return auth_error_response(AdminAuthError::Unauthorized);
     };
-    if let Err(error) = authenticate_new_api_token(token, &config).await {
+    if let Err(error) = authenticate_new_api_token(&state.admin_auth, token, &config, false).await {
         return auth_error_response(error);
     }
 
@@ -560,27 +637,46 @@ async fn exchange_external_auth(
 }
 
 async fn authenticate(
+    state: &AppState,
     headers: &HeaderMap,
     config: &Config,
 ) -> Result<session::AdminUser, AdminAuthError> {
+    authenticate_with_cache_policy(&state.admin_auth, headers, config, true).await
+}
+
+async fn authenticate_with_cache_policy(
+    admin_auth: &AdminAuthState,
+    headers: &HeaderMap,
+    config: &Config,
+    allow_cache: bool,
+) -> Result<session::AdminUser, AdminAuthError> {
     if let Some(token) = bearer_token(headers) {
-        return authenticate_new_api_token(token, config).await;
+        return authenticate_new_api_token(admin_auth, token, config, allow_cache).await;
     }
     if let Some(token) = external_auth_cookie(headers) {
-        return authenticate_new_api_token(token, config).await;
+        return authenticate_new_api_token(admin_auth, token, config, allow_cache).await;
     }
     authenticate_with_secret(headers, config.admin_session_secret.as_deref())
 }
 
 async fn authenticate_new_api_token(
+    admin_auth: &AdminAuthState,
     token: &str,
     config: &Config,
+    allow_cache: bool,
 ) -> Result<session::AdminUser, AdminAuthError> {
+    let cache_key = AdminAuthState::cache_key(&config.upstream_base_url, token);
+    let now_ms = unix_time_millis();
+    if allow_cache && let Some(cached) = admin_auth.get_cached(&cache_key, now_ms) {
+        return Ok(cached);
+    }
+
     let url = config
         .upstream_base_url
         .join("/api/user/self")
         .map_err(|_| AdminAuthError::Unavailable)?;
-    let response = reqwest::Client::new()
+    let response = admin_auth
+        .client
         .get(url)
         .bearer_auth(token)
         .header("user-agent", "ai-bridge-admin-auth")
@@ -591,6 +687,7 @@ async fn authenticate_new_api_token(
             AdminAuthError::Unavailable
         })?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        admin_auth.evict(&cache_key);
         tracing::warn!(
             status = %response.status(),
             "new-api refused the presented dashboard token; the console session token is invalid or expired"
@@ -598,6 +695,7 @@ async fn authenticate_new_api_token(
         return Err(AdminAuthError::Unauthorized);
     }
     if response.status() == reqwest::StatusCode::FORBIDDEN {
+        admin_auth.evict(&cache_key);
         tracing::warn!(
             status = %response.status(),
             "new-api rejected the presented dashboard token; the account is not an administrator"
@@ -613,14 +711,26 @@ async fn authenticate_new_api_token(
         AdminAuthError::Unavailable
     })?;
     if !body.success {
+        admin_auth.evict(&cache_key);
         return Err(AdminAuthError::Unauthorized);
     }
-    let user = body.data.ok_or(AdminAuthError::Unauthorized)?;
-    require_admin(session::AdminUser {
+    let Some(user) = body.data else {
+        admin_auth.evict(&cache_key);
+        return Err(AdminAuthError::Unauthorized);
+    };
+    let verified = match require_admin(session::AdminUser {
         id: user.id,
         username: user.username,
         role: user.role,
-    })
+    }) {
+        Ok(admin_user) => admin_user,
+        Err(err) => {
+            admin_auth.evict(&cache_key);
+            return Err(err);
+        }
+    };
+    admin_auth.put_cached(cache_key, verified.clone(), unix_time_millis());
+    Ok(verified)
 }
 
 /// CSRF binding only protects ambient cookie credentials. A Bearer token is
@@ -647,10 +757,13 @@ fn credential_source(headers: &HeaderMap) -> &'static str {
 }
 
 async fn authorize_mutation(
+    state: &AppState,
     headers: &HeaderMap,
     config: &Config,
 ) -> Result<session::AdminUser, AdminAuthError> {
-    let user = authenticate(headers, config).await?;
+    // Write operations always re-verify live against new-api rather than trusting
+    // the short-TTL read cache, and immediately evict revoked tokens on failure.
+    let user = authenticate_with_cache_policy(&state.admin_auth, headers, config, false).await?;
     if !needs_csrf_binding(headers) {
         return Ok(user);
     }
@@ -1032,5 +1145,79 @@ mod tests {
             )])),
             "session_cookie"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_token_cache_serves_reads_and_revalidates_live_on_mutations() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let should_reject = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let hits_server = hits.clone();
+        let reject_server = should_reject.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                hits_server.fetch_add(1, Ordering::SeqCst);
+                let response = if reject_server.load(Ordering::SeqCst) {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"success\":false}"
+                } else {
+                    let body = r#"{"success":true,"data":{"id":1,"username":"root","role":100}}"#;
+                    &format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut config = Config::from_env().unwrap_or_else(|_| {
+            panic!("default Config::from_env should succeed with cyber_policy_rules.json")
+        });
+        config.upstream_base_url = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let admin_auth = AdminAuthState::new().unwrap();
+        let headers = HeaderMap::from_iter([(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer dashboard-token"),
+        )]);
+
+        // First read populates positive cache via upstream
+        let u1 = authenticate_with_cache_policy(&admin_auth, &headers, &config, true)
+            .await
+            .unwrap();
+        assert_eq!(u1.username, "root");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second read hits cache without contacting upstream
+        let u2 = authenticate_with_cache_policy(&admin_auth, &headers, &config, true)
+            .await
+            .unwrap();
+        assert_eq!(u2.id, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Revoke upstream token: live mutation check bypasses cache, fails with 401, and evicts cache
+        should_reject.store(true, Ordering::SeqCst);
+        let mutation_check =
+            authenticate_with_cache_policy(&admin_auth, &headers, &config, false).await;
+        assert_eq!(mutation_check, Err(AdminAuthError::Unauthorized));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Subsequent read also sees evicted cache and fails closed
+        let read_after_evict =
+            authenticate_with_cache_policy(&admin_auth, &headers, &config, true).await;
+        assert_eq!(read_after_evict, Err(AdminAuthError::Unauthorized));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        server.abort();
     }
 }

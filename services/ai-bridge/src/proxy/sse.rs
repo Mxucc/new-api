@@ -1,10 +1,11 @@
-use std::{pin::Pin, time::Duration};
+use std::{borrow::Cow, pin::Pin, sync::OnceLock, time::Duration};
 
+use aho_corasick::AhoCorasick;
 use axum::{
     body::Body,
     http::{HeaderValue, Response, StatusCode, header},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, TryStreamExt};
 use serde_json::{Value, json};
 use tracing::warn;
@@ -12,7 +13,7 @@ use tracing::warn;
 use crate::config::Config;
 
 use super::{
-    ProxyRequest, contains_substring_case_insensitive, execute_upstream,
+    ProxyRequest, execute_upstream,
     retry::{CyberPolicyCheck, cyber_policy_check_has_error},
 };
 
@@ -195,7 +196,8 @@ impl SseStreamStep {
 
 #[derive(Default)]
 pub(crate) struct SseEventBuffer {
-    pending: Vec<u8>,
+    pending: BytesMut,
+    scan_offset: usize,
 }
 
 pub(crate) struct SseFrame {
@@ -204,16 +206,30 @@ pub(crate) struct SseFrame {
 
 impl SseEventBuffer {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Vec<SseFrame> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+
+        let prev_len = self.pending.len();
         self.pending.extend_from_slice(chunk);
         let mut frames = Vec::new();
 
-        while let Some(end) = find_sse_event_end(&self.pending) {
-            let event = self.pending.drain(..end).collect::<Vec<_>>();
-            frames.push(SseFrame {
-                bytes: Bytes::from(event),
-            });
+        // A double-line-ending (\n\n, \r\r, or \r\n\r\n) spanning chunk boundaries
+        // can start at most 3 bytes before the newly appended bytes. Step back one
+        // extra byte if that position lands on the '\n' half of a "\r\n" pair.
+        let mut search_from = self.scan_offset.min(prev_len).saturating_sub(3);
+        if search_from > 0 && self.pending.get(search_from - 1) == Some(&b'\r') {
+            search_from -= 1;
         }
 
+        while let Some(rel_end) = find_sse_event_end(&self.pending[search_from..]) {
+            let end = search_from + rel_end;
+            let event = self.pending.split_to(end).freeze();
+            frames.push(SseFrame { bytes: event });
+            search_from = 0;
+        }
+
+        self.scan_offset = self.pending.len();
         frames
     }
 
@@ -222,11 +238,12 @@ impl SseEventBuffer {
     }
 
     pub(crate) fn take_remaining(&mut self) -> Option<Bytes> {
+        self.scan_offset = 0;
         if self.pending.is_empty() {
             return None;
         }
 
-        Some(Bytes::from(std::mem::take(&mut self.pending)))
+        Some(self.pending.split().freeze())
     }
 }
 
@@ -381,37 +398,67 @@ impl CyberPolicyJsonInspector {
     }
 }
 
+static CYBER_POLICY_JSON_CHUNK_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
+static CYBER_POLICY_SUBSTRING_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
+
+pub(crate) fn contains_cyber_policy_ascii_case_insensitive(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && CYBER_POLICY_SUBSTRING_MATCHER
+            .get_or_init(|| {
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(["cyber_policy"])
+                    .expect("static cyber_policy pattern must compile")
+            })
+            .is_match(bytes)
+}
+
 /// 检测 JSON chunk 是否包含 cyber_policy 错误模式
 ///
 /// 搜索模式：
 /// - `"code":"cyber_policy"` (无空格)
 /// - `"code": "cyber_policy"` (有空格)
 fn json_chunk_has_cyber_policy_error(chunk: &[u8]) -> bool {
-    contains_substring_case_insensitive(chunk, b"\"code\":\"cyber_policy\"")
-        || contains_substring_case_insensitive(chunk, b"\"code\": \"cyber_policy\"")
+    !chunk.is_empty()
+        && CYBER_POLICY_JSON_CHUNK_MATCHER
+            .get_or_init(|| {
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build([r#""code":"cyber_policy""#, r#""code": "cyber_policy""#])
+                    .expect("static cyber_policy json chunk patterns must compile")
+            })
+            .is_match(chunk)
+}
+
+fn append_sse_data_field<'a>(acc: &mut Option<Cow<'a, str>>, value: &'a str) {
+    match acc {
+        None => *acc = Some(Cow::Borrowed(value)),
+        Some(existing) => {
+            let buf = existing.to_mut();
+            buf.push('\n');
+            buf.push_str(value);
+        }
+    }
 }
 
 pub(crate) fn sse_frame_has_cyber_policy_error(frame: &[u8]) -> bool {
-    // Fast path: short-circuit if frame doesn't contain "cyber_policy" substring
-    // This avoids expensive JSON parsing for the vast majority of SSE frames
-    // Use a simple byte search that works for both ASCII and UTF-8
-    if !contains_substring_case_insensitive(frame, b"cyber_policy") {
+    // Fast path: short-circuit via SIMD/DFA matcher when frame lacks "cyber_policy"
+    if !contains_cyber_policy_ascii_case_insensitive(frame) {
         return false;
     }
 
-    let mut data = String::new();
-    let mut first = true;
+    let mut data: Option<Cow<'_, str>> = None;
     for field in sse_frame_fields(frame) {
         if field.name == "data" {
-            if !first {
-                data.push('\n');
-            }
-            data.push_str(field.value);
-            first = false;
+            append_sse_data_field(&mut data, field.value);
         }
     }
 
-    if data.trim().is_empty() || data.trim() == "[DONE]" {
+    let Some(data) = data else {
+        return false;
+    };
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
         return false;
     }
 
@@ -423,31 +470,33 @@ pub(crate) fn sse_frame_has_cyber_policy_error(frame: &[u8]) -> bool {
 
 pub(super) fn sse_frame_is_stream_progress(frame: &[u8]) -> bool {
     let mut event_name = None;
-    let mut data = String::new();
-    let mut first = true;
+    let mut data: Option<Cow<'_, str>> = None;
     for field in sse_frame_fields(frame) {
         match field.name {
             "event" if event_name.is_none() => event_name = Some(field.value),
-            "data" => {
-                if !first {
-                    data.push('\n');
-                }
-                data.push_str(field.value);
-                first = false;
-            }
+            "data" => append_sse_data_field(&mut data, field.value),
             _ => {}
         }
     }
 
-    if data.trim() == "[DONE]" {
+    if event_name.is_some_and(stream_event_name_is_progress) {
         return true;
     }
 
-    let Ok(value) = serde_json::from_str::<Value>(&data) else {
-        return event_name.is_some_and(stream_event_name_is_progress);
+    let Some(data) = data else {
+        return false;
     };
+    let trimmed = data.trim();
+    if trimmed == "[DONE]" {
+        return true;
+    }
+    if trimmed.is_empty() {
+        return false;
+    }
 
-    json_value_is_stream_progress(&value) || event_name.is_some_and(stream_event_name_is_progress)
+    serde_json::from_str::<Value>(&data)
+        .ok()
+        .is_some_and(|value| json_value_is_stream_progress(&value))
 }
 
 pub(crate) struct SseField<'a> {

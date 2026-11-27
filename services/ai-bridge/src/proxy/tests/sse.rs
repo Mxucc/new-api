@@ -80,6 +80,37 @@ fn sse_event_buffer_waits_for_complete_event_boundaries() {
     assert_eq!(buffer.buffered_len(), 0);
 }
 
+#[test]
+fn sse_event_buffer_handles_split_crlf_mixed_endings_and_multi_frame_chunks() {
+    let mut buffer = SseEventBuffer::default();
+
+    // Mixed "\r\n" followed by "\n" must NOT be mistaken for "\n\n" across chunks
+    assert!(buffer.push(b"data: part1\r\n").is_empty());
+    assert!(buffer.push(b"\nstill-same-event").is_empty());
+
+    // Now complete with "\r\n\r\n" split byte-by-byte across chunks
+    assert!(buffer.push(b"\r").is_empty());
+    assert!(buffer.push(b"\n").is_empty());
+    assert!(buffer.push(b"\r").is_empty());
+    let frames = buffer.push(b"\n");
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        frames[0].bytes,
+        Bytes::from_static(b"data: part1\r\n\nstill-same-event\r\n\r\n")
+    );
+
+    // Multi-frame burst + trailing partial bytes
+    let burst = buffer.push(b"data: a\n\ndata: b\r\rdata: tail");
+    assert_eq!(burst.len(), 2);
+    assert_eq!(burst[0].bytes, Bytes::from_static(b"data: a\n\n"));
+    assert_eq!(burst[1].bytes, Bytes::from_static(b"data: b\r\r"));
+    assert_eq!(
+        buffer.take_remaining(),
+        Some(Bytes::from_static(b"data: tail"))
+    );
+    assert_eq!(buffer.buffered_len(), 0);
+}
+
 #[tokio::test]
 async fn stream_event_stall_timeout_is_disabled_for_playground_paths() {
     let ctx = test_proxy_request("/pg/chat/completions", Bytes::from_static(b"{}"));

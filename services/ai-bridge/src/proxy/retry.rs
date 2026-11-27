@@ -8,7 +8,9 @@ use tracing::warn;
 
 use crate::config::Config;
 
-use super::{ProxyRequest, contains_substring_case_insensitive, is_event_stream_headers};
+use super::{
+    ProxyRequest, is_event_stream_headers, sse::contains_cyber_policy_ascii_case_insensitive,
+};
 
 pub(crate) struct BufferedUpstreamResponse {
     pub(crate) upstream_status: u16,
@@ -73,7 +75,7 @@ pub(super) struct CyberPolicyCheck {
 pub(crate) fn body_has_cyber_policy_error(body: &[u8]) -> bool {
     // 优化：快速路径 - 如果响应体不包含 "cyber_policy" 字符串，直接返回 false
     // 这避免了对绝大多数正常响应进行昂贵的 JSON 解析
-    if !contains_substring_case_insensitive(body, b"cyber_policy") {
+    if !contains_cyber_policy_ascii_case_insensitive(body) {
         return false;
     }
 
@@ -488,24 +490,47 @@ fn text_mentions_schema_or_format(text: &str) -> bool {
         || text.contains("format")
 }
 
+const NON_RETRYABLE_QUOTA_PATTERNS: &[&str] = &[
+    NEW_API_INSUFFICIENT_USER_QUOTA_CODE,
+    NEW_API_PRE_CONSUME_TOKEN_QUOTA_FAILED_CODE,
+    OPENAI_INSUFFICIENT_QUOTA_CODE,
+    "insufficient balance",
+    "balance insufficient",
+    "not enough balance",
+    "not enough credit",
+    "credit balance is too low",
+    "quota is not enough",
+    "not enough quota",
+    "billing hard limit",
+    "用户额度不足",
+    "预扣费额度失败",
+    "订阅额度不足",
+    "余额不足",
+    "额度不足",
+];
+
+const RETRYABLE_CAPACITY_PATTERNS: &[&str] = &[
+    "at capacity",
+    "at_capacity",
+    "server overloaded",
+    "overloaded",
+    "upstream failed",
+    "upstream_failed",
+];
+
+static NON_RETRYABLE_QUOTA_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
+static RETRYABLE_CAPACITY_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
+
 pub(super) fn has_non_retryable_quota_error_text(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains(NEW_API_INSUFFICIENT_USER_QUOTA_CODE)
-        || text.contains(NEW_API_PRE_CONSUME_TOKEN_QUOTA_FAILED_CODE)
-        || text.contains(OPENAI_INSUFFICIENT_QUOTA_CODE)
-        || text.contains("insufficient balance")
-        || text.contains("balance insufficient")
-        || text.contains("not enough balance")
-        || text.contains("not enough credit")
-        || text.contains("credit balance is too low")
-        || text.contains("quota is not enough")
-        || text.contains("not enough quota")
-        || text.contains("billing hard limit")
-        || text.contains("用户额度不足")
-        || text.contains("预扣费额度失败")
-        || text.contains("订阅额度不足")
-        || text.contains("余额不足")
-        || text.contains("额度不足")
+    !text.is_empty()
+        && NON_RETRYABLE_QUOTA_MATCHER
+            .get_or_init(|| {
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(NON_RETRYABLE_QUOTA_PATTERNS)
+                    .expect("static non-retryable quota patterns must compile")
+            })
+            .is_match(text)
 }
 
 fn retryable_error_value(value: &Value) -> bool {
@@ -535,15 +560,15 @@ fn retryable_error_value(value: &Value) -> bool {
 }
 
 pub(super) fn has_retryable_capacity_text(text: &str) -> bool {
-    // 优化：使用单次遍历检查多个模式，避免 6 次独立的字符串搜索
-    // 转换为小写后进行匹配，比多次 case-insensitive 搜索更快
-    let text_lower = text.to_ascii_lowercase();
-    text_lower.contains("at capacity")
-        || text_lower.contains("at_capacity")
-        || text_lower.contains("server overloaded")
-        || text_lower.contains("overloaded")
-        || text_lower.contains("upstream failed")
-        || text_lower.contains("upstream_failed")
+    !text.is_empty()
+        && RETRYABLE_CAPACITY_MATCHER
+            .get_or_init(|| {
+                AhoCorasick::builder()
+                    .ascii_case_insensitive(true)
+                    .build(RETRYABLE_CAPACITY_PATTERNS)
+                    .expect("static retryable capacity patterns must compile")
+            })
+            .is_match(text)
 }
 
 fn exponential_429_delay(previous_retry_count: usize, config: &Config) -> Duration {

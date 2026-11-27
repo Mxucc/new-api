@@ -84,6 +84,7 @@ pub struct AppState {
     pub forensic_writer: Arc<ForensicWriter>,
     pub(crate) observability: Arc<Observability>,
     pub tool_compat: Arc<crate::tool_compat::ToolCompatState>,
+    pub(crate) admin_auth: crate::admin::AdminAuthState,
 }
 
 // Note: AppState does not implement Clone because:
@@ -125,6 +126,7 @@ pub struct ProxyRequest {
     pub started_at: Instant,
     pub queue_started_at: Option<Instant>,
     pub queue_wait: Duration,
+    pub is_stream: bool,
     pub is_image_generation: bool,
 }
 
@@ -212,6 +214,7 @@ impl AppState {
             config.forensic_queue_capacity,
         )
         .context("failed to start forensic writer")?;
+        let admin_auth = crate::admin::AdminAuthState::new()?;
         let runtime = RuntimeState::new(config)?;
 
         Ok(Self {
@@ -228,6 +231,7 @@ impl AppState {
             forensic_writer,
             observability,
             tool_compat: Arc::new(crate::tool_compat::ToolCompatState::new()),
+            admin_auth,
         })
     }
 
@@ -262,6 +266,27 @@ impl AppState {
         ctx.whitelist_cache = self.whitelist_cache.clone();
         ctx.forensic_writer = self.forensic_writer.clone();
         ctx
+    }
+
+    pub(crate) fn try_or_force_acquire_permit(&self, ctx: &ProxyRequest) -> Option<RateLimitPermit> {
+        if ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key) {
+            Some(self.rate_limiter.force_acquire(ctx.api_key.identity()))
+        } else {
+            self.rate_limiter.try_acquire(ctx.api_key.identity())
+        }
+    }
+
+    pub(crate) async fn acquire_permit_with_queue_wait(
+        &self,
+        ctx: &ProxyRequest,
+    ) -> (RateLimitPermit, bool, Duration) {
+        if let Some(permit) = self.try_or_force_acquire_permit(ctx) {
+            (permit, false, Duration::ZERO)
+        } else {
+            let queue_started_at = Instant::now();
+            let permit = self.rate_limiter.acquire(ctx.api_key.identity()).await;
+            (permit, true, queue_started_at.elapsed())
+        }
     }
 
     pub fn reload_runtime(&self, config: Config) -> Result<()> {
@@ -522,13 +547,13 @@ pub(crate) fn log_bad_gateway_final_request(
 }
 
 fn log_bad_gateway_trigger_request(
-    config: &Config,
+    _config: &Config,
     ctx: &ProxyRequest,
     trigger: logger::BadGatewayTriggerLog<'_>,
 ) {
     ctx.forensic_writer
         .enqueue_bad_gateway(&logger::BadGatewayRequestLog {
-            config,
+            config: &ctx.config,
             api_key: &ctx.api_key,
             method: ctx.method_str(),
             uri: &ctx.uri,
@@ -600,7 +625,7 @@ pub(crate) enum CyberPolicyAction {
     PassThrough,
 }
 
-pub(crate) fn block_cyber_policy_key(ctx: &ProxyRequest) -> CyberPolicyAction {
+pub(crate) async fn block_cyber_policy_key(ctx: &ProxyRequest) -> CyberPolicyAction {
     if !ctx.config.cyber_policy_ban_enabled {
         warn!(
             event = "cyber_policy_ban_disabled",
@@ -644,6 +669,40 @@ pub(crate) fn block_cyber_policy_key(ctx: &ProxyRequest) -> CyberPolicyAction {
         return CyberPolicyAction::Block;
     }
 
+    let ctx_owned = ctx.clone();
+    match tokio::task::spawn_blocking(move || persist_confirmed_cyber_policy_violation(&ctx_owned))
+        .await
+    {
+        Ok(action) => action,
+        Err(join_error) => {
+            error!(
+                event = "cyber_policy_persistence_task_panicked",
+                error = %join_error,
+                api_key_masked = ctx.api_key.masked(),
+                api_key_hash = ctx.api_key.hash(),
+                path = %ctx.path,
+                "cyber-policy persistence blocking task panicked"
+            );
+            CyberPolicyAction::Block
+        }
+    }
+}
+
+pub(crate) fn spawn_cyber_policy_background_check(ctx: &ProxyRequest) {
+    let ctx_clone = ctx.clone();
+    tokio::spawn(async move {
+        let action = block_cyber_policy_key(&ctx_clone).await;
+        if matches!(action, CyberPolicyAction::Block) {
+            warn!(
+                event = "cyber_policy_detected_async",
+                api_key_masked = ctx_clone.api_key.masked(),
+                "cyber_policy detected in background, blacklisted for future requests"
+            );
+        }
+    });
+}
+
+fn persist_confirmed_cyber_policy_violation(ctx: &ProxyRequest) -> CyberPolicyAction {
     match ctx
         .whitelist_cache
         .api_key_is_whitelisted_in_file(&ctx.config.cyber_policy_whitelist_file, &ctx.api_key)
@@ -1140,9 +1199,8 @@ pub async fn handle_protocol(
         }
     }
 
-    // 检测是否为图片生成请求（两种场景）：
-    // 1. 直接图片接口：/v1/images/generations、/v1/images/edits
-    // 2. Chat 接口使用 image_generation 工具
+    // 单次检测流式标记与图片生成标记，避免后续分支重复扫描 body
+    let is_stream = is_stream_request(&headers, &body);
     let is_image_generation =
         is_image_model_path(&path) || responses_chat::uses_image_generation_tool(&body);
 
@@ -1165,6 +1223,7 @@ pub async fn handle_protocol(
         started_at,
         queue_started_at: None,
         queue_wait: Duration::ZERO,
+        is_stream,
         is_image_generation,
     };
 
@@ -1200,35 +1259,15 @@ pub async fn handle_protocol(
             ctx.is_image_generation,
         )
     {
-        let is_whitelisted = ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key);
-        if is_stream_request(&ctx.headers, &ctx.body) {
-            let permit = if is_whitelisted {
-                Some(state.rate_limiter.force_acquire(ctx.api_key.identity()))
-            } else {
-                state.rate_limiter.try_acquire(ctx.api_key.identity())
-            };
+        if ctx.is_stream {
+            let permit = state.try_or_force_acquire_permit(&ctx);
             return crate::tool_compat::runtime::forward_gpt_responses_stream(
                 state, ctx, permit, gpt_model,
             )
             .await;
         }
 
-        let (permit, queued, queue_wait) = if is_whitelisted {
-            (
-                state.rate_limiter.force_acquire(ctx.api_key.identity()),
-                false,
-                Duration::ZERO,
-            )
-        } else if let Some(permit) = state.rate_limiter.try_acquire(ctx.api_key.identity()) {
-            (permit, false, Duration::ZERO)
-        } else {
-            let queue_started_at = Instant::now();
-            (
-                state.rate_limiter.acquire(ctx.api_key.identity()).await,
-                true,
-                queue_started_at.elapsed(),
-            )
-        };
+        let (permit, queued, queue_wait) = state.acquire_permit_with_queue_wait(&ctx).await;
         return crate::tool_compat::runtime::forward_gpt_responses_nonstream(
             state,
             ctx.with_queue_wait(queue_wait),
@@ -1239,37 +1278,14 @@ pub async fn handle_protocol(
         .await;
     }
 
-    let is_whitelisted = ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key);
-
-    if is_stream_request(&ctx.headers, &ctx.body) {
-        let permit = if is_whitelisted {
-            Some(state.rate_limiter.force_acquire(ctx.api_key.identity()))
-        } else {
-            state.rate_limiter.try_acquire(ctx.api_key.identity())
-        };
-        if let Some(permit) = permit {
+    if ctx.is_stream {
+        if let Some(permit) = state.try_or_force_acquire_permit(&ctx) {
             return forward_stream_with_permit_or_retry_sse(state, ctx, permit).await;
         }
         return stream_response_with_optional_permit(state, ctx, None, None);
     }
 
-    let (permit, queued, queue_wait) = if is_whitelisted {
-        (
-            state.rate_limiter.force_acquire(ctx.api_key.identity()),
-            false,
-            Duration::ZERO,
-        )
-    } else if let Some(permit) = state.rate_limiter.try_acquire(ctx.api_key.identity()) {
-        (permit, false, Duration::ZERO)
-    } else {
-        let queue_started_at = Instant::now();
-        (
-            state.rate_limiter.acquire(ctx.api_key.identity()).await,
-            true,
-            queue_started_at.elapsed(),
-        )
-    };
-
+    let (permit, queued, queue_wait) = state.acquire_permit_with_queue_wait(&ctx).await;
     forward_with_permit(state, ctx.with_queue_wait(queue_wait), permit, queued).await
 }
 
@@ -1305,6 +1321,7 @@ async fn forward_unbuffered_request_body(
         started_at,
         queue_started_at: None,
         queue_wait: Duration::ZERO,
+        is_stream: false,
         is_image_generation: false,
     };
     logger::log_debug_operation(
@@ -1320,22 +1337,7 @@ async fn forward_unbuffered_request_body(
         ),
     );
 
-    let (permit, queued, queue_wait) = if ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key) {
-        (
-            state.rate_limiter.force_acquire(ctx.api_key.identity()),
-            false,
-            Duration::ZERO,
-        )
-    } else if let Some(permit) = state.rate_limiter.try_acquire(ctx.api_key.identity()) {
-        (permit, false, Duration::ZERO)
-    } else {
-        let queue_started_at = Instant::now();
-        (
-            state.rate_limiter.acquire(ctx.api_key.identity()).await,
-            true,
-            queue_started_at.elapsed(),
-        )
-    };
+    let (permit, queued, queue_wait) = state.acquire_permit_with_queue_wait(&ctx).await;
     let ctx = state.bind_runtime_snapshot(ctx.with_queue_wait(queue_wait));
 
     let upload_limit_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1417,7 +1419,7 @@ pub async fn forward_with_permit(
     match execute_upstream_retrying_with_permit(&state, &ctx, permit).await {
         Ok((upstream, permit)) => {
             let config = ctx.config.clone();
-            response_from_upstream(&state, &config, ctx, upstream, permit, queued)
+            response_from_upstream(&state, &config, ctx, upstream, permit, queued).await
         }
         Err(error) => {
             error!(error = %error, path = %ctx.path, "upstream request failed");
@@ -1509,14 +1511,14 @@ async fn forward_responses_nonstream_chat_fallback(
 fn should_use_responses_nonstream_chat_fallback(ctx: &ProxyRequest) -> bool {
     ctx.config.responses_nonstream_chat_fallback
         && responses_chat::is_responses_create_endpoint(&ctx.method, &ctx.path)
-        && !is_stream_request(&ctx.headers, &ctx.body)
-        && !responses_chat::uses_image_generation_tool(&ctx.body)
+        && !ctx.is_stream
+        && !ctx.is_image_generation
 }
 
 fn is_responses_nonstream_image_generation_request(ctx: &ProxyRequest) -> bool {
     responses_chat::is_responses_create_endpoint(&ctx.method, &ctx.path)
-        && !is_stream_request(&ctx.headers, &ctx.body)
-        && responses_chat::uses_image_generation_tool(&ctx.body)
+        && !ctx.is_stream
+        && ctx.is_image_generation
 }
 
 fn responses_chat_fallback_request(
@@ -1558,7 +1560,7 @@ async fn response_from_chat_fallback_upstream(
         &upstream.body,
     );
     if buffered_upstream_response_has_cyber_policy_error(&upstream) {
-        let action = block_cyber_policy_key(&ctx);
+        let action = block_cyber_policy_key(&ctx).await;
         match action {
             CyberPolicyAction::WhitelistLog | CyberPolicyAction::PassThrough => {
                 log_proxy_request(&ctx, upstream_status, queued, Some(upstream_status));
@@ -1703,7 +1705,7 @@ pub(crate) async fn forward_stream_with_permit_or_retry_sse(
                 }
                 UpstreamRetryDecision::ForwardBuffered(upstream) => {
                     let config = ctx.config.clone();
-                    response_from_upstream(&state, &config, ctx, upstream, permit, false)
+                    response_from_upstream(&state, &config, ctx, upstream, permit, false).await
                 }
                 UpstreamRetryDecision::Retry {
                     retry_plan,
@@ -2135,17 +2137,6 @@ pub(crate) fn status_from_u16(status: u16) -> StatusCode {
 
 pub(crate) fn io_error(error: reqwest::Error) -> std::io::Error {
     std::io::Error::other(error)
-}
-
-// Helper function to check if haystack contains needle (case-insensitive ASCII)
-fn contains_substring_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
-
-    haystack
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 #[cfg(test)]

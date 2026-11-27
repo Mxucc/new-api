@@ -24,11 +24,7 @@ pub fn is_image_endpoint(path: &str) -> bool {
 
 pub fn handle_image_request(state: Arc<AppState>, ctx: ProxyRequest) -> Response<Body> {
     let ctx = state.bind_runtime_snapshot(ctx);
-    let initial_permit = if ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key) {
-        Some(state.rate_limiter.force_acquire(ctx.api_key.identity()))
-    } else {
-        state.rate_limiter.try_acquire(ctx.api_key.identity())
-    };
+    let initial_permit = state.try_or_force_acquire_permit(&ctx);
     match selected_response_mode(&ctx) {
         SelectedImageResponseMode::Json => image_json_response(state, ctx, initial_permit),
         SelectedImageResponseMode::Sse => image_sse_response(state, ctx, initial_permit),
@@ -37,11 +33,7 @@ pub fn handle_image_request(state: Arc<AppState>, ctx: ProxyRequest) -> Response
 
 pub fn handle_image_json_request(state: Arc<AppState>, ctx: ProxyRequest) -> Response<Body> {
     let ctx = state.bind_runtime_snapshot(ctx);
-    let initial_permit = if ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key) {
-        Some(state.rate_limiter.force_acquire(ctx.api_key.identity()))
-    } else {
-        state.rate_limiter.try_acquire(ctx.api_key.identity())
-    };
+    let initial_permit = state.try_or_force_acquire_permit(&ctx);
     image_json_response(state, ctx, initial_permit)
 }
 
@@ -91,21 +83,76 @@ fn wants_image_sse(headers: &HeaderMap) -> bool {
         || headers
             .get("x-ai-bridge-image-sse")
             .and_then(|value| value.to_str().ok())
-            .map(|value| {
-                matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
+            .map(str::trim)
+            .is_some_and(|value| {
+                value == "1"
+                    || value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("yes")
+                    || value.eq_ignore_ascii_case("on")
             })
-            .unwrap_or(false)
 }
 
 fn header_contains(headers: &HeaderMap, name: header::HeaderName, needle: &str) -> bool {
+    let ned = needle.as_bytes();
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_ascii_lowercase().contains(needle))
-        .unwrap_or(false)
+        .is_some_and(|value| {
+            let hay = value.as_bytes();
+            hay.len() >= ned.len() && hay.windows(ned.len()).any(|w| w.eq_ignore_ascii_case(ned))
+        })
+}
+
+fn record_and_log_image_retry(
+    state: &AppState,
+    ctx: &ProxyRequest,
+    retry_plan: &proxy::RetryPlan,
+    retry_count: usize,
+    retry_log: proxy::BadGatewayRetryLog<'_>,
+) {
+    proxy::record_retry_cooldown(state, ctx, retry_plan);
+    proxy::log_bad_gateway_retry_request(&ctx.config, ctx, retry_plan, retry_count, retry_log);
+    logger::log_upstream_retry(logger::UpstreamRetryLog {
+        api_key: &ctx.api_key,
+        method: ctx.method.as_str(),
+        path: &ctx.path,
+        attempt: retry_count,
+        upstream_status: retry_plan.upstream_status,
+        retry_reason: retry_plan.reason,
+        delay: retry_plan.delay,
+        retry_after: retry_plan.retry_after.clone(),
+    });
+}
+
+fn log_image_final_gateway_status(
+    ctx: &ProxyRequest,
+    upstream_status: u16,
+    upstream_headers: &HeaderMap,
+    body: &[u8],
+    condition_502: &'static str,
+    condition_503: &'static str,
+) {
+    if upstream_status == StatusCode::BAD_GATEWAY.as_u16() {
+        proxy::log_bad_gateway_final_request(
+            &ctx.config,
+            ctx,
+            condition_502,
+            Some(upstream_status),
+            Some(upstream_headers),
+            Some(body),
+            None,
+        );
+    } else if upstream_status == StatusCode::SERVICE_UNAVAILABLE.as_u16() {
+        proxy::log_bad_gateway_final_request(
+            &ctx.config,
+            ctx,
+            condition_503,
+            Some(upstream_status),
+            Some(upstream_headers),
+            Some(body),
+            None,
+        );
+    }
 }
 
 fn image_json_response(
@@ -188,10 +235,9 @@ fn image_json_response(
                             upstream_body,
                         } => (retry_plan, upstream_headers, upstream_body),
                     };
-                    proxy::record_retry_cooldown(&state, &ctx, &retry_plan);
                     retry_count += 1;
-                    proxy::log_bad_gateway_retry_request(
-                        &ctx.config,
+                    record_and_log_image_retry(
+                        &state,
                         &ctx,
                         &retry_plan,
                         retry_count,
@@ -202,16 +248,6 @@ fn image_json_response(
                             upstream_error: None,
                         },
                     );
-                    logger::log_upstream_retry(logger::UpstreamRetryLog {
-                        api_key: &ctx.api_key,
-                        method: ctx.method.as_str(),
-                        path: &ctx.path,
-                        attempt: retry_count,
-                        upstream_status: retry_plan.upstream_status,
-                        retry_reason: retry_plan.reason,
-                        delay: retry_plan.delay,
-                        retry_after: retry_plan.retry_after,
-                    });
                     let retry_sleep = tokio::time::sleep(retry_plan.delay);
                     tokio::pin!(retry_sleep);
                     loop {
@@ -231,10 +267,9 @@ fn image_json_response(
                         break Err(error);
                     };
 
-                    proxy::record_retry_cooldown(&state, &ctx, &retry_plan);
                     retry_count += 1;
-                    proxy::log_bad_gateway_retry_request(
-                        &ctx.config,
+                    record_and_log_image_retry(
+                        &state,
                         &ctx,
                         &retry_plan,
                         retry_count,
@@ -245,16 +280,6 @@ fn image_json_response(
                             upstream_error: Some(&logger::error_chain(&error)),
                         },
                     );
-                    logger::log_upstream_retry(logger::UpstreamRetryLog {
-                        api_key: &ctx.api_key,
-                        method: ctx.method.as_str(),
-                        path: &ctx.path,
-                        attempt: retry_count,
-                        upstream_status: retry_plan.upstream_status,
-                        retry_reason: retry_plan.reason,
-                        delay: retry_plan.delay,
-                        retry_after: retry_plan.retry_after,
-                    });
                     let retry_sleep = tokio::time::sleep(retry_plan.delay);
                     tokio::pin!(retry_sleep);
                     loop {
@@ -327,7 +352,7 @@ fn image_json_response(
                     if proxy::body_has_cyber_policy_error(&body)
                     || (upstream_is_sse && proxy::sse_body_has_cyber_policy_error(&body))
                     {
-                        match proxy::block_cyber_policy_key(&ctx) {
+                        match proxy::block_cyber_policy_key(&ctx).await {
                             proxy::CyberPolicyAction::WhitelistLog
                             | proxy::CyberPolicyAction::PassThrough => {
                                 if upstream_is_sse {
@@ -361,28 +386,14 @@ fn image_json_response(
                         );
                         yield Bytes::from(body);
                     } else {
-                        if upstream_status == StatusCode::BAD_GATEWAY.as_u16() {
-                            proxy::log_bad_gateway_final_request(
-                                &ctx.config,
-                                &ctx,
-                                "image_json_upstream_http_502_final",
-                                Some(upstream_status),
-                                Some(&upstream_headers),
-                                Some(&body),
-                                None,
-                            );
-                        }
-                        if upstream_status == StatusCode::SERVICE_UNAVAILABLE.as_u16() {
-                            proxy::log_bad_gateway_final_request(
-                                &ctx.config,
-                                &ctx,
-                                "image_json_upstream_http_503_final",
-                                Some(upstream_status),
-                                Some(&upstream_headers),
-                                Some(&body),
-                                None,
-                            );
-                        }
+                        log_image_final_gateway_status(
+                            &ctx,
+                            upstream_status,
+                            &upstream_headers,
+                            &body,
+                            "image_json_upstream_http_502_final",
+                            "image_json_upstream_http_503_final",
+                        );
                         logger::log_debug_operation(
                             &ctx.config,
                             &ctx.api_key,
@@ -503,10 +514,9 @@ fn image_sse_response(
                             upstream_body,
                         } => (retry_plan, upstream_headers, upstream_body),
                     };
-                    proxy::record_retry_cooldown(&state, &ctx, &retry_plan);
                     retry_count += 1;
-                    proxy::log_bad_gateway_retry_request(
-                        &ctx.config,
+                    record_and_log_image_retry(
+                        &state,
                         &ctx,
                         &retry_plan,
                         retry_count,
@@ -517,16 +527,6 @@ fn image_sse_response(
                             upstream_error: None,
                         },
                     );
-                    logger::log_upstream_retry(logger::UpstreamRetryLog {
-                        api_key: &ctx.api_key,
-                        method: ctx.method.as_str(),
-                        path: &ctx.path,
-                        attempt: retry_count,
-                        upstream_status: retry_plan.upstream_status,
-                        retry_reason: retry_plan.reason,
-                        delay: retry_plan.delay,
-                        retry_after: retry_plan.retry_after,
-                    });
                     let retry_sleep = tokio::time::sleep(retry_plan.delay);
                     tokio::pin!(retry_sleep);
                     loop {
@@ -546,10 +546,9 @@ fn image_sse_response(
                         break Err(error);
                     };
 
-                    proxy::record_retry_cooldown(&state, &ctx, &retry_plan);
                     retry_count += 1;
-                    proxy::log_bad_gateway_retry_request(
-                        &ctx.config,
+                    record_and_log_image_retry(
+                        &state,
                         &ctx,
                         &retry_plan,
                         retry_count,
@@ -560,16 +559,6 @@ fn image_sse_response(
                             upstream_error: Some(&logger::error_chain(&error)),
                         },
                     );
-                    logger::log_upstream_retry(logger::UpstreamRetryLog {
-                        api_key: &ctx.api_key,
-                        method: ctx.method.as_str(),
-                        path: &ctx.path,
-                        attempt: retry_count,
-                        upstream_status: retry_plan.upstream_status,
-                        retry_reason: retry_plan.reason,
-                        delay: retry_plan.delay,
-                        retry_after: retry_plan.retry_after,
-                    });
                     let retry_sleep = tokio::time::sleep(retry_plan.delay);
                     tokio::pin!(retry_sleep);
                     loop {
@@ -629,7 +618,7 @@ fn image_sse_response(
                                 &upstream.body,
                             );
                             if proxy::sse_body_has_cyber_policy_error(&upstream.body) {
-                                match proxy::block_cyber_policy_key(&ctx) {
+                                match proxy::block_cyber_policy_key(&ctx).await {
                                     proxy::CyberPolicyAction::WhitelistLog
                                     | proxy::CyberPolicyAction::PassThrough => {
                                         yield upstream.body;
@@ -663,7 +652,7 @@ fn image_sse_response(
                                                     body_chunks.push(chunk);
                                                 }
                                                 if detected {
-                                                    let action = proxy::block_cyber_policy_key(&ctx);
+                                                    let action = proxy::block_cyber_policy_key(&ctx).await;
                                                     let should_stop = matches!(action, proxy::CyberPolicyAction::Block);
                                                     cyber_policy_action = Some(action);
                                                     if should_stop {
@@ -692,7 +681,7 @@ fn image_sse_response(
                                 body_chunks.push(body);
                             }
                             if detected {
-                                cyber_policy_action = Some(proxy::block_cyber_policy_key(&ctx));
+                                cyber_policy_action = Some(proxy::block_cyber_policy_key(&ctx).await);
                             }
                         }
                     }
@@ -709,10 +698,13 @@ fn image_sse_response(
                             &upstream_headers,
                             &body,
                         );
-                        let cyber_policy_action = cyber_policy_action.or_else(|| {
-                            (inspector.finish() || proxy::body_has_cyber_policy_error(&body))
-                                .then(|| proxy::block_cyber_policy_key(&ctx))
-                        });
+                        let cyber_policy_action = match cyber_policy_action {
+                            Some(action) => Some(action),
+                            None if inspector.finish() || proxy::body_has_cyber_policy_error(&body) => {
+                                Some(proxy::block_cyber_policy_key(&ctx).await)
+                            }
+                            None => None,
+                        };
                         if let Some(action) = cyber_policy_action {
                             match action {
                                 proxy::CyberPolicyAction::WhitelistLog
@@ -729,28 +721,14 @@ fn image_sse_response(
                             }
                             yield proxy::done_bytes();
                         } else {
-                            if upstream_status == StatusCode::BAD_GATEWAY.as_u16() {
-                                proxy::log_bad_gateway_final_request(
-                                    &ctx.config,
-                                    &ctx,
-                                    "image_sse_upstream_http_502_final",
-                                    Some(upstream_status),
-                                    Some(&upstream_headers),
-                                    Some(&body),
-                                    None,
-                                );
-                            }
-                            if upstream_status == StatusCode::SERVICE_UNAVAILABLE.as_u16() {
-                                proxy::log_bad_gateway_final_request(
-                                    &ctx.config,
-                                    &ctx,
-                                    "image_sse_upstream_http_503_final",
-                                    Some(upstream_status),
-                                    Some(&upstream_headers),
-                                    Some(&body),
-                                    None,
-                                );
-                            }
+                            log_image_final_gateway_status(
+                                &ctx,
+                                upstream_status,
+                                &upstream_headers,
+                                &body,
+                                "image_sse_upstream_http_502_final",
+                                "image_sse_upstream_http_503_final",
+                            );
                             let payload = if (200..300).contains(&upstream_status) {
                                 body
                             } else {

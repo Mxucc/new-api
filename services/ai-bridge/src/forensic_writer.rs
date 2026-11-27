@@ -131,7 +131,6 @@ enum WriterMessage {
     CyberPolicy(Box<CyberPolicyBlackJob>),
     CyberPolicyWhite(Box<CyberPolicyWhiteJob>),
     BadGateway(Box<BadGatewayJob>),
-    #[cfg(test)]
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -156,7 +155,6 @@ pub struct CyberPolicyBlackEnqueue {
 ///   startup), preserving forensic semantics across restarts.
 pub struct ForensicWriter {
     sender: mpsc::Sender<WriterMessage>,
-    cyber_policy_log_path: PathBuf,
     cyber_policy_ip_counts: Arc<DashMap<IpAddr, usize>>,
     cyber_policy_white_key_counts: Arc<DashMap<String, usize>>,
     cyber_policy_budget: MinuteBudget,
@@ -216,7 +214,6 @@ impl ForensicWriter {
         let task_handle = spawn_writer_task(receiver);
         let writer = Arc::new(Self {
             sender,
-            cyber_policy_log_path,
             cyber_policy_ip_counts,
             cyber_policy_white_key_counts,
             cyber_policy_budget: MinuteBudget::new(),
@@ -237,7 +234,7 @@ impl ForensicWriter {
         entry: &CyberPolicyBlackRequestLog<'a>,
     ) -> Option<CyberPolicyBlackEnqueue> {
         let now = SystemTime::now();
-        let path = self.cyber_policy_log_path.clone();
+        let path = entry.config.cyber_policy_black_log_file.clone();
         let mut count_entry = self
             .cyber_policy_ip_counts
             .entry(entry.client_ip)
@@ -258,7 +255,7 @@ impl ForensicWriter {
         }
 
         let job = CyberPolicyBlackJob {
-            config: Arc::new(entry.config.clone()),
+            config: entry.config.clone(),
             api_key: entry
                 .api_key
                 .forensic_snapshot(entry.config.forensic_include_api_key),
@@ -293,7 +290,7 @@ impl ForensicWriter {
         let key_hash = entry.api_key.hash().to_owned();
         let mut count_entry = self
             .cyber_policy_white_key_counts
-            .entry(key_hash.clone())
+            .entry(key_hash)
             .or_insert(0);
         *count_entry += 1;
         let trigger_count = *count_entry;
@@ -308,7 +305,7 @@ impl ForensicWriter {
         }
 
         let job = CyberPolicyWhiteJob {
-            config: Arc::new(entry.config.clone()),
+            config: entry.config.clone(),
             api_key: entry
                 .api_key
                 .forensic_snapshot(entry.config.forensic_include_api_key),
@@ -343,7 +340,7 @@ impl ForensicWriter {
             return;
         }
         let job = BadGatewayJob {
-            config: Arc::new(entry.config.clone()),
+            config: entry.config.clone(),
             api_key: entry
                 .api_key
                 .forensic_snapshot(entry.config.forensic_include_api_key),
@@ -397,15 +394,19 @@ impl ForensicWriter {
 
     /// Block until every previously-enqueued message has been processed.
     ///
-    /// Used by tests that read back the on-disk file immediately after
-    /// triggering a write.
-    #[cfg(test)]
+    /// Used by graceful shutdown and tests that read back on-disk files
+    /// immediately after triggering a write.
     pub async fn flush(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.sender.send(WriterMessage::Flush(tx)).await.is_err() {
             return;
         }
         let _ = rx.await;
+    }
+
+    /// Flush pending forensic records up to `timeout` during graceful shutdown.
+    pub async fn flush_with_timeout(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.flush()).await.is_ok()
     }
 }
 
@@ -474,7 +475,6 @@ fn spawn_writer_task(mut receiver: mpsc::Receiver<WriterMessage>) -> tokio::task
                         );
                     }
                 }
-                #[cfg(test)]
                 WriterMessage::Flush(ack) => {
                     let _ = ack.send(());
                 }
@@ -839,7 +839,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let white_path = unique_temp_path("enqueue-cp-white");
         let writer = ForensicWriter::new(path.clone(), white_path).unwrap();
-        let config = fixture_config(path.clone());
+        let config = Arc::new(fixture_config(path.clone()));
         let api_key = test_api_key();
         let summary = PromptSummary::default();
         let headers = HeaderMap::new();
@@ -881,6 +881,7 @@ mod tests {
         let writer = ForensicWriter::new(path.clone(), white_path).unwrap();
         let mut config = fixture_config(path.clone());
         config.forensic_max_body_bytes = 4;
+        let config = Arc::new(config);
         let api_key = test_api_key();
         let summary = PromptSummary::default();
         let headers = HeaderMap::new();
@@ -925,6 +926,7 @@ mod tests {
         let writer = ForensicWriter::new(path.clone(), white_path).unwrap();
         let mut config = fixture_config(path.clone());
         config.forensic_include_api_key = true;
+        let config = Arc::new(config);
         let api_key = test_api_key();
         let summary = PromptSummary::default();
         let headers = HeaderMap::new();
@@ -962,6 +964,7 @@ mod tests {
         let writer = ForensicWriter::new(path.clone(), white_path).unwrap();
         let mut config = fixture_config(path.clone());
         config.forensic_max_records_per_minute = 1;
+        let config = Arc::new(config);
         let api_key = test_api_key();
         let summary = PromptSummary::default();
         let headers = HeaderMap::new();
@@ -1007,7 +1010,6 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(1);
         let writer = ForensicWriter {
             sender,
-            cyber_policy_log_path: unique_temp_path("queue-black"),
             cyber_policy_ip_counts: Arc::new(DashMap::new()),
             cyber_policy_white_key_counts: Arc::new(DashMap::new()),
             cyber_policy_budget: MinuteBudget::new(),
@@ -1076,7 +1078,7 @@ mod tests {
 
         let white_path = unique_temp_path("replay-white");
         let writer = ForensicWriter::new(path.clone(), white_path).unwrap();
-        let config = fixture_config(path.clone());
+        let config = Arc::new(fixture_config(path.clone()));
         let api_key = test_api_key();
         let summary = PromptSummary::default();
         let headers = HeaderMap::new();
@@ -1125,6 +1127,7 @@ mod tests {
         let writer = ForensicWriter::new(black_path.clone(), white_path.clone()).unwrap();
         let mut config = fixture_config(black_path.clone());
         config.cyber_policy_white_log_file = white_path.clone();
+        let config = Arc::new(config);
         let api_key = test_api_key();
         let summary = PromptSummary::default();
         let headers = HeaderMap::new();
@@ -1150,6 +1153,49 @@ mod tests {
 
         writer.flush().await;
         let _ = std::fs::remove_file(&black_path);
+        let _ = std::fs::remove_file(&white_path);
+    }
+
+    #[tokio::test]
+    async fn enqueue_cyber_policy_uses_reloaded_config_path_and_flushes_with_timeout() {
+        let initial_path = unique_temp_path("reload-initial-black");
+        let reloaded_path = unique_temp_path("reload-updated-black");
+        let white_path = unique_temp_path("reload-white");
+        let _ = std::fs::remove_file(&initial_path);
+        let _ = std::fs::remove_file(&reloaded_path);
+
+        let writer = ForensicWriter::new(initial_path.clone(), white_path.clone()).unwrap();
+        let reloaded_config = Arc::new(fixture_config(reloaded_path.clone()));
+        let api_key = test_api_key();
+        let summary = PromptSummary::default();
+        let headers = HeaderMap::new();
+        let entry = CyberPolicyBlackRequestLog {
+            config: &reloaded_config,
+            api_key: &api_key,
+            method: "POST",
+            uri: &Uri::from_static("/v1/responses"),
+            path: "/v1/responses",
+            headers: &headers,
+            original_body: b"{}",
+            body: b"{}",
+            client_ip: "203.0.113.77".parse().unwrap(),
+            prompt_summary: &summary,
+            queue_wait: Duration::ZERO,
+        };
+
+        let enqueued = writer.enqueue_cyber_policy_black(&entry).unwrap();
+        assert_eq!(enqueued.path, reloaded_path);
+        assert!(writer.flush_with_timeout(Duration::from_secs(2)).await);
+        assert!(!initial_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&reloaded_path)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        let _ = std::fs::remove_file(&reloaded_path);
         let _ = std::fs::remove_file(&white_path);
     }
 }

@@ -187,6 +187,9 @@ fn test_proxy_request_with_runtime_and_writer(
     headers.insert(header::AUTHORIZATION, "Bearer sk-test".parse().unwrap());
     headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
     let api_key = ApiKeyInfo::from_headers(&headers);
+    let is_stream = is_stream_request(&headers, &body);
+    let is_image_generation =
+        is_image_model_path(path) || responses_chat::uses_image_generation_tool(&body);
 
     ProxyRequest {
         config,
@@ -207,7 +210,8 @@ fn test_proxy_request_with_runtime_and_writer(
         started_at: Instant::now(),
         queue_started_at: None,
         queue_wait: Duration::ZERO,
-        is_image_generation: false,
+        is_stream,
+        is_image_generation,
     }
 }
 

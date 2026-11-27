@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use crate::{
     logger,
@@ -24,9 +24,10 @@ use crate::{
         forward_with_permit, heartbeat_bytes, io_error, is_event_stream_headers,
         json_error_response, log_bad_gateway_final_request, log_bad_gateway_retry_request,
         log_proxy_request, record_retry_cooldown, record_upstream_auth_failure,
-        response_from_upstream, retry_plan_for_upstream_request_error, sse_event_bytes,
-        sse_frame_has_cyber_policy_error, sse_response, status_from_u16,
-        stream_response_with_optional_permit, upstream_error_event, upstream_response_error_event,
+        response_from_upstream, retry_plan_for_upstream_request_error,
+        spawn_cyber_policy_background_check, sse_event_bytes, sse_frame_has_cyber_policy_error,
+        sse_response, status_from_u16, stream_response_with_optional_permit, upstream_error_event,
+        upstream_response_error_event,
     },
     rate_limit::RateLimitPermit,
     tool_compat::{
@@ -235,7 +236,7 @@ pub async fn forward_gpt_responses_nonstream(
             Some(&err_msg),
         );
         let config = attempt_ctx.config.clone();
-        return response_from_upstream(&state, &config, attempt_ctx, upstream, permit, queued);
+        return response_from_upstream(&state, &config, attempt_ctx, upstream, permit, queued).await;
     }
 
     let mut raw_upstream_text = String::from_utf8_lossy(&upstream.body).into_owned();
@@ -244,7 +245,8 @@ pub async fn forward_gpt_responses_nonstream(
     } else {
         let Ok(val) = serde_json::from_slice::<Value>(&upstream.body) else {
             let config = attempt_ctx.config.clone();
-            return response_from_upstream(&state, &config, attempt_ctx, upstream, permit, queued);
+            return response_from_upstream(&state, &config, attempt_ctx, upstream, permit, queued)
+                .await;
         };
         val
     };
@@ -309,7 +311,8 @@ pub async fn forward_gpt_responses_nonstream(
                     retry_up,
                     permit,
                     queued,
-                );
+                )
+                .await;
             }
         } else {
             log_proxy_request(&attempt_ctx, StatusCode::BAD_GATEWAY.as_u16(), queued, None);
@@ -606,7 +609,8 @@ async fn forward_gpt_responses_stream_uncommitted_head(
                                 buffered,
                                 permit,
                                 false,
-                            );
+                            )
+                            .await;
                         }
 
                         return build_gpt_responses_sse_response(
@@ -633,7 +637,8 @@ async fn forward_gpt_responses_stream_uncommitted_head(
                             buffered,
                             permit,
                             false,
-                        );
+                        )
+                        .await;
                     }
                     UpstreamRetryDecision::Retry {
                         retry_plan,
@@ -1197,17 +1202,7 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                             yield done_bytes();
 
                             if cyber_detected {
-                                let ctx_clone = ctx.clone();
-                                tokio::spawn(async move {
-                                    let action = block_cyber_policy_key(&ctx_clone);
-                                    if matches!(action, CyberPolicyAction::Block) {
-                                        warn!(
-                                            event = "cyber_policy_detected_async",
-                                            api_key_masked = ctx_clone.api_key.masked(),
-                                            "cyber_policy detected in background, blacklisted for future requests"
-                                        );
-                                    }
-                                });
+                                spawn_cyber_policy_background_check(&ctx);
                             }
 
                             finalize_stream_observability(
@@ -1310,17 +1305,7 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                     yield done_bytes();
 
                     if cyber_detected {
-                        let ctx_clone = ctx.clone();
-                        tokio::spawn(async move {
-                            let action = block_cyber_policy_key(&ctx_clone);
-                            if matches!(action, CyberPolicyAction::Block) {
-                                warn!(
-                                    event = "cyber_policy_detected_async",
-                                    api_key_masked = ctx_clone.api_key.masked(),
-                                    "cyber_policy detected in background, blacklisted for future requests"
-                                );
-                            }
-                        });
+                        spawn_cyber_policy_background_check(&ctx);
                     }
 
                     finalize_stream_observability(
@@ -1354,7 +1339,7 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                                             body_chunks.push(chunk);
                                         }
                                         if detected {
-                                            let action = block_cyber_policy_key(&ctx);
+                                            let action = block_cyber_policy_key(&ctx).await;
                                             let should_stop = matches!(action, CyberPolicyAction::Block);
                                             cyber_policy_action = Some(action);
                                             if should_stop {
@@ -1380,10 +1365,13 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                     } else {
                         let mut body = body_chunks_to_bytes(body_chunks);
                         record_upstream_auth_failure(&state, &ctx, upstream_status, &upstream_headers, &body);
-                        let cyber_policy_action = cyber_policy_action.or_else(|| {
-                            (inspector.finish() || body_has_cyber_policy_error(&body))
-                                .then(|| block_cyber_policy_key(&ctx))
-                        });
+                        let cyber_policy_action = match cyber_policy_action {
+                            Some(action) => Some(action),
+                            None if inspector.finish() || body_has_cyber_policy_error(&body) => {
+                                Some(block_cyber_policy_key(&ctx).await)
+                            }
+                            None => None,
+                        };
 
                         if let Some(action) = cyber_policy_action {
                             match action {
@@ -1497,7 +1485,7 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                     Some(&err_msg),
                 );
                 if body_has_cyber_policy_error(&buffered.body) {
-                    match block_cyber_policy_key(&ctx) {
+                    match block_cyber_policy_key(&ctx).await {
                         CyberPolicyAction::WhitelistLog | CyberPolicyAction::PassThrough => {
                             let payload = json!({
                                 "upstream_status": upstream_status,

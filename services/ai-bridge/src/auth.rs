@@ -439,40 +439,37 @@ impl WhitelistCache {
 #[derive(Debug, Clone)]
 pub struct ApiKeyInfo {
     raw: Option<String>,
+    present: bool,
     // 使用 Cow 避免 missing key 场景的字符串分配
-    // 正常请求有 API key 时分配 String，missing key 时使用静态字符串引用
+    // 正常请求有 API key 时仅分配单份 "key:<64-hex>"，hash() 直接切片其前 16 位 hex
     identity: Cow<'static, str>,
     masked: Cow<'static, str>,
-    hash: Cow<'static, str>,
 }
 
 impl ApiKeyInfo {
     pub fn from_headers(headers: &HeaderMap) -> Self {
         let raw = extract_bearer_token(headers);
+        let present = raw.is_some();
         let identity = raw
-            .as_ref()
-            .map(|s| Cow::Owned(format!("key:{}", hash_api_key_full(s))))
-            .unwrap_or_else(|| Cow::Borrowed(MISSING_KEY_IDENTITY));
+            .as_deref()
+            .map(|s| Cow::Owned(key_identity_from_raw(s)))
+            .unwrap_or(Cow::Borrowed(MISSING_KEY_IDENTITY));
         let masked = raw
             .as_deref()
             .map(|s| Cow::Owned(mask_api_key(s)))
-            .unwrap_or_else(|| Cow::Borrowed("missing"));
-        let hash = raw
-            .as_deref()
-            .map(|s| Cow::Owned(hash_api_key(s)))
-            .unwrap_or_else(|| Cow::Borrowed("missing"));
+            .unwrap_or(Cow::Borrowed("missing"));
 
         Self {
             raw,
+            present,
             identity,
             masked,
-            hash,
         }
     }
 
     pub fn from_headers_with_fallback(headers: &HeaderMap, client_ip: IpAddr) -> Self {
         let mut info = Self::from_headers(headers);
-        if info.raw.is_some() {
+        if info.present {
             return info;
         }
 
@@ -489,11 +486,18 @@ impl ApiKeyInfo {
     }
 
     pub fn hash(&self) -> &str {
-        &self.hash
+        if self.present
+            && let Some(hex) = self.identity.strip_prefix("key:")
+            && hex.len() >= 16
+        {
+            &hex[..16]
+        } else {
+            "missing"
+        }
     }
 
     pub fn is_present(&self) -> bool {
-        self.raw.is_some()
+        self.present
     }
 
     pub(crate) fn raw_secret_for_blacklist(&self) -> Option<&str> {
@@ -591,11 +595,23 @@ pub(crate) fn admin_identity_id(identity: &str) -> String {
     hash_api_key_full(identity)
 }
 
+fn key_identity_from_raw(api_key: &str) -> String {
+    let digest = Sha256::digest(api_key.as_bytes());
+    let mut hex_buf = [0u8; 64];
+    hex::encode_to_slice(digest, &mut hex_buf).expect("SHA-256 digest fits into 64 hex bytes");
+    let mut identity = String::with_capacity(4 + 64);
+    identity.push_str("key:");
+    identity.push_str(std::str::from_utf8(&hex_buf).expect("hex output is valid ASCII"));
+    identity
+}
+
 fn admin_api_key_entry(api_key: &str) -> AdminApiKeyEntry {
+    let id = hash_api_key_full(api_key);
+    let fingerprint = id[..16].to_owned();
     AdminApiKeyEntry {
-        id: hash_api_key_full(api_key),
+        id,
         masked: mask_api_key(api_key),
-        fingerprint: hash_api_key(api_key),
+        fingerprint,
     }
 }
 
@@ -877,6 +893,13 @@ mod tests {
         assert!(api_key.identity().starts_with("key:"));
         assert!(!api_key.identity().contains("sk-test-123"));
         assert!(api_key.is_present());
+        assert_eq!(api_key.hash(), hash_api_key("sk-test-123"));
+
+        let redacted = api_key.forensic_snapshot(false);
+        assert!(redacted.is_present());
+        assert_eq!(redacted.raw_secret_for_forensic_log(), None);
+        assert_eq!(redacted.hash(), hash_api_key("sk-test-123"));
+        assert_eq!(redacted.masked(), mask_api_key("sk-test-123"));
     }
 
     #[test]

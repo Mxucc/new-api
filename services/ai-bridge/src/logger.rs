@@ -3,6 +3,7 @@ use std::{
     io,
     net::IpAddr,
     path::Path,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -180,7 +181,7 @@ pub fn log_upstream_retry(entry: UpstreamRetryLog<'_>) {
 /// Borrowed view of a cyber-policy black-log record. The actual write is
 /// performed asynchronously by [`crate::forensic_writer::ForensicWriter`].
 pub struct CyberPolicyBlackRequestLog<'a> {
-    pub config: &'a Config,
+    pub config: &'a Arc<Config>,
     pub api_key: &'a ApiKeyInfo,
     pub method: &'a str,
     pub uri: &'a Uri,
@@ -196,7 +197,7 @@ pub struct CyberPolicyBlackRequestLog<'a> {
 /// Borrowed view of a 502/503 forensic-log record. The actual write is performed
 /// asynchronously by [`crate::forensic_writer::ForensicWriter`].
 pub struct BadGatewayRequestLog<'a> {
-    pub config: &'a Config,
+    pub config: &'a Arc<Config>,
     pub api_key: &'a ApiKeyInfo,
     pub method: &'a str,
     pub uri: &'a Uri,
@@ -263,7 +264,7 @@ pub(crate) fn cyber_policy_black_request_json(
 }
 
 pub struct CyberPolicyWhiteRequestLog<'a> {
-    pub config: &'a Config,
+    pub config: &'a Arc<Config>,
     pub api_key: &'a ApiKeyInfo,
     pub method: &'a str,
     pub uri: &'a Uri,
@@ -387,9 +388,16 @@ fn header_value_json(name: &str, bytes: &[u8]) -> Value {
 
 fn is_sensitive_header(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        name,
         "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-    )
+    ) || [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 fn bytes_json(bytes: &[u8]) -> Value {

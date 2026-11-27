@@ -110,7 +110,7 @@ pub(crate) async fn get_control(
     headers: HeaderMap,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authenticate(&headers, &config).await {
+    if let Err(error) = authenticate(&state, &headers, &config).await {
         return super::auth_error_response(error);
     }
     let state_for_task = state.clone();
@@ -135,7 +135,7 @@ pub(crate) async fn put_config(
     Json(update): Json<AdminConfigUpdate>,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authorize_mutation(&headers, &config).await {
+    if let Err(error) = authorize_mutation(&state, &headers, &config).await {
         return super::auth_error_response(error);
     }
     if let Err(message) = validate_config_update(&update.values) {
@@ -177,7 +177,7 @@ pub(crate) async fn put_config(
 
 pub(crate) async fn reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authorize_mutation(&headers, &config).await {
+    if let Err(error) = authorize_mutation(&state, &headers, &config).await {
         return super::auth_error_response(error);
     }
     let state_for_task = state.clone();
@@ -260,7 +260,7 @@ async fn mutate_list(
     action: &'static str,
 ) -> Response {
     let config = state.config_snapshot();
-    if let Err(error) = authorize_mutation(&headers, &config).await {
+    if let Err(error) = authorize_mutation(&state, &headers, &config).await {
         return super::auth_error_response(error);
     }
     if !matches!(
