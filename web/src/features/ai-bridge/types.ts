@@ -16,13 +16,125 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-
 export type AiBridgeTab =
   | 'overview'
+  | 'tools'
   | 'cooldowns'
   | 'access'
   | 'config'
   | 'logs'
+
+export type AiBridgeToolCompatMode =
+  | 'auto'
+  | 'passthrough'
+  | 'flatten'
+  | 'function_wrap'
+  | 'xml_bridge'
+
+export interface AiBridgeLearnedToolMode {
+  id: string
+  key_scope: string
+  key_masked: string
+  model: string
+  mode: string
+  source: string
+  detail: string
+  updated_at_ms: number
+}
+
+export interface AiBridgeToolCallPreview {
+  type: string
+  name: string
+  call_id: string
+  payload_preview: string
+}
+
+export interface AiBridgeToolCompatRecordSummary {
+  id: number
+  kind: 'proxy' | 'probe' | 'debug' | string
+  timestamp_ms: number
+  key_masked: string
+  key_fingerprint: string
+  model: string
+  mode_used: string
+  stream: boolean
+  upstream_status: number
+  latency_ms: number
+  tool_names: string[]
+  tool_calls_count: number
+  tool_calls_preview: AiBridgeToolCallPreview[]
+  assistant_preview: string
+  session_wakeup: boolean
+  stream_retry: boolean
+  ok: boolean
+  error: string
+}
+
+export interface AiBridgeToolCompatRecordDetail {
+  summary: AiBridgeToolCompatRecordSummary
+  request_headers: Record<string, unknown>
+  client_request: unknown
+  upstream_request: unknown
+  upstream_raw: string
+  bridged_response: unknown
+  tool_calls: Record<string, unknown>[]
+  assistant_text: string
+}
+
+export interface AiBridgeToolCompatSnapshot {
+  enabled: boolean
+  configured_mode: string
+  async_scan_enabled: boolean
+  session_wakeup_enabled: boolean
+  stream_sniff_ms: number
+  eligible_requests: number
+  bridged_requests: number
+  restored_tool_calls: number
+  stream_retries: number
+  nonstream_retries: number
+  session_wakeups: number
+  async_scans: number
+  learned_modes_total: number
+  learned_modes: AiBridgeLearnedToolMode[]
+  recent_records: AiBridgeToolCompatRecordSummary[]
+}
+
+export interface AiBridgeToolProbeStage {
+  stage: number
+  mode_tested: string
+  upstream_status: number
+  latency_ms: number
+  called_tool: boolean
+  denied_tool: boolean
+  note: string
+}
+
+export interface AiBridgeToolProbeRequest {
+  api_key: string
+  model: string
+  action?: 'probe' | 'debug'
+  mode?: AiBridgeToolCompatMode
+  tool_kind?: 'custom' | 'function'
+  command?: string
+  mock_tool_output?: string
+  run_turn2?: boolean
+  save_learned_mode?: boolean
+}
+
+export interface AiBridgeToolProbeResponse {
+  ok: boolean
+  action: string
+  model: string
+  recommended_mode: string
+  learned_saved: boolean
+  record_id: number
+  latency_ms: number
+  stages: AiBridgeToolProbeStage[]
+  tool_calls: Record<string, unknown>[]
+  assistant_text: string
+  turn2_assistant_text: string | null
+  detail: string
+}
 
 /** `GET /ai-bridge/api/me` payload. */
 export interface AiBridgeIdentity {
@@ -124,6 +236,7 @@ export interface AiBridgeSnapshot {
   blacklist: AiBridgeBlacklist
   whitelist: AiBridgeWhitelist
   observability: AiBridgeObservability
+  tool_compat?: AiBridgeToolCompatSnapshot
 }
 
 export type AiBridgeConfigFieldKind =
@@ -154,6 +267,7 @@ export interface AiBridgePolicies {
   upstream_error_cooldown_enabled: boolean
   upstream_502_cooldown_enabled: boolean
   stream_event_stall_retry_enabled: boolean
+  responses_tool_compat_enabled?: boolean
 }
 
 export interface AiBridgeOverrideFile {

@@ -22,6 +22,7 @@ import {
   Settings,
   ShieldCheck,
   TimerReset,
+  Wrench,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -33,6 +34,7 @@ export const AI_BRIDGE_TABS: {
   icon: LucideIcon
 }[] = [
   { value: 'overview', label: 'Overview', icon: Activity },
+  { value: 'tools', label: 'Tool Compatibility', icon: Wrench },
   { value: 'cooldowns', label: 'Cooldowns', icon: TimerReset },
   { value: 'access', label: 'Access Lists', icon: ShieldCheck },
   { value: 'config', label: 'Configuration', icon: Settings },
@@ -100,6 +102,14 @@ export const AI_BRIDGE_FIELD_LABEL_KEYS: Record<string, string> = {
   AI_BRIDGE_CYBER_POLICY_CONFIRMATION_RULES_FILE: 'Confirmation rules file',
   AI_BRIDGE_FILTER_TOOLS_BY_MODEL: 'Per-model tool filter (JSON)',
   AI_BRIDGE_TOOL_FILTER_SCAN_LIMIT: 'Tool filter scan limit (bytes)',
+  AI_BRIDGE_RESPONSES_TOOL_COMPAT_ENABLED: 'Responses GPT tool compatibility',
+  AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE: 'Responses tool compatibility mode',
+  AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN:
+    'Asynchronous tool scan for unknown GPT models',
+  AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP:
+    'Automatic session wakeup for tool-refused turns',
+  AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS:
+    'Stream refusal lookahead window (ms)',
 }
 
 export const AI_BRIDGE_POLICY_LABEL_KEYS = {
@@ -109,7 +119,27 @@ export const AI_BRIDGE_POLICY_LABEL_KEYS = {
   upstream_error_cooldown_enabled: 'Cross-request cooldown after 429',
   upstream_502_cooldown_enabled: 'Cooldown retry after 502',
   stream_event_stall_retry_enabled: 'Retry stalled streams',
+  responses_tool_compat_enabled: 'Responses GPT tool compatibility',
 } as const
+
+export const AI_BRIDGE_TOOL_MODE_LABEL_KEYS: Record<string, string> = {
+  auto: 'Auto detect',
+  passthrough: 'Native passthrough',
+  flatten: 'Flatten additional_tools',
+  function_wrap: 'Function wrap',
+  xml_bridge: 'XML protocol bridge',
+}
+
+export const AI_BRIDGE_TOOL_SOURCE_LABEL_KEYS: Record<string, string> = {
+  manual: 'Manual override',
+  manual_probe: 'Manual probe',
+  async_scan: 'Async scan',
+  stream_denial_retry: 'Stream interception',
+  stream_recovery: 'Stream recovery',
+  live_denial_retry: 'Live refusal retry',
+  live_recovery: 'Live recovery',
+  live_verified: 'Live verified',
+}
 
 export const AI_BRIDGE_AUTH_POLICY_LABEL_KEYS: Record<string, string> = {
   off: 'Off',

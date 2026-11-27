@@ -22,25 +22,34 @@ import { toast } from 'sonner'
 
 import {
   clearAiBridgeCooldown,
+  clearAiBridgeToolModes,
   createAiBridgeListEntry,
   deleteAiBridgeListEntry,
   fetchAiBridgeControl,
   fetchAiBridgeIdentity,
   fetchAiBridgeSnapshot,
+  fetchAiBridgeToolCompatRecord,
   reloadAiBridgeConfig,
+  runAiBridgeToolProbe,
   saveAiBridgeConfig,
+  upsertAiBridgeToolMode,
 } from '../api'
 import { AI_BRIDGE_SNAPSHOT_REFETCH_INTERVAL_MS } from '../constants'
 import {
   readAiBridgeError,
   resolveAiBridgeErrorMessageKey,
 } from '../lib/errors'
-import type { AiBridgeCooldownKind, AiBridgeListKind } from '../types'
+import type {
+  AiBridgeCooldownKind,
+  AiBridgeListKind,
+  AiBridgeToolProbeRequest,
+} from '../types'
 
 export const aiBridgeQueryKeys = {
   identity: ['ai-bridge', 'me'] as const,
   snapshot: ['ai-bridge', 'snapshot'] as const,
   control: ['ai-bridge', 'control'] as const,
+  toolRecord: (id: number) => ['ai-bridge', 'tool-compat-record', id] as const,
 }
 
 /**
@@ -221,6 +230,105 @@ export function useReloadAiBridgeConfig() {
           resolveAiBridgeErrorMessageKey(
             error,
             'Unable to reload the configuration.'
+          )
+        )
+      )
+    },
+    meta: { errorToast: false },
+  })
+}
+
+export function useAiBridgeToolCompatRecord(id: number | null) {
+  return useQuery({
+    queryKey: aiBridgeQueryKeys.toolRecord(id ?? 0),
+    queryFn: () => fetchAiBridgeToolCompatRecord(id ?? 0),
+    enabled: id != null && id > 0,
+    retry: false,
+    meta: { errorToast: false },
+  })
+}
+
+export function useRunAiBridgeToolProbe() {
+  const client = useQueryClient()
+  const { t } = useTranslation()
+  return useMutation({
+    mutationFn: (input: {
+      csrfToken: string
+      payload: AiBridgeToolProbeRequest
+    }) => runAiBridgeToolProbe(input.csrfToken, input.payload),
+    onSuccess: (res) => {
+      void client.invalidateQueries({ queryKey: aiBridgeQueryKeys.snapshot })
+      if (res.ok) {
+        toast.success(t('Tool probe completed'))
+      } else {
+        toast.warning(t('Tool probe finished without a verified tool call'))
+      }
+    },
+    onError: (error) => {
+      toast.error(
+        t(
+          resolveAiBridgeErrorMessageKey(
+            error,
+            'Unable to run the tool compatibility probe.'
+          )
+        )
+      )
+    },
+    meta: { errorToast: false },
+  })
+}
+
+export function useUpsertAiBridgeToolMode() {
+  const client = useQueryClient()
+  const { t } = useTranslation()
+  return useMutation({
+    mutationFn: (input: {
+      csrfToken: string
+      key_scope?: string
+      api_key?: string
+      model: string
+      mode: string
+    }) =>
+      upsertAiBridgeToolMode(input.csrfToken, {
+        key_scope: input.key_scope,
+        api_key: input.api_key,
+        model: input.model,
+        mode: input.mode,
+      }),
+    onSuccess: () => {
+      toast.success(t('Tool compatibility mode updated'))
+      void client.invalidateQueries({ queryKey: aiBridgeQueryKeys.snapshot })
+    },
+    onError: (error) => {
+      toast.error(
+        t(
+          resolveAiBridgeErrorMessageKey(
+            error,
+            'Unable to update the tool compatibility mode.'
+          )
+        )
+      )
+    },
+    meta: { errorToast: false },
+  })
+}
+
+export function useClearAiBridgeToolModes() {
+  const client = useQueryClient()
+  const { t } = useTranslation()
+  return useMutation({
+    mutationFn: (input: { csrfToken: string; id?: string }) =>
+      clearAiBridgeToolModes(input.csrfToken, input.id),
+    onSuccess: () => {
+      toast.success(t('Learned tool modes cleared'))
+      void client.invalidateQueries({ queryKey: aiBridgeQueryKeys.snapshot })
+    },
+    onError: (error) => {
+      toast.error(
+        t(
+          resolveAiBridgeErrorMessageKey(
+            error,
+            'Unable to clear learned tool modes.'
           )
         )
       )

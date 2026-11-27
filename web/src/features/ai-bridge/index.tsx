@@ -31,6 +31,7 @@ import { ConfigPanel } from './components/config-panel'
 import { CooldownsPanel } from './components/cooldowns-panel'
 import { LogsPanel } from './components/logs-panel'
 import { OverviewPanel } from './components/overview-panel'
+import { ToolCompatPanel } from './components/tool-compat-panel'
 import { AI_BRIDGE_TABS, resolveAiBridgeTab } from './constants'
 import {
   useAiBridgeControl,
@@ -82,7 +83,9 @@ export function AiBridgeConsole() {
   } else {
     const snapshot = snapshotQuery.data
     let panel: ReactNode
-    if (currentTab === 'cooldowns') {
+    if (currentTab === 'tools') {
+      panel = <ToolCompatPanel snapshot={snapshot} csrfToken={csrfToken} />
+    } else if (currentTab === 'cooldowns') {
       panel = <CooldownsPanel snapshot={snapshot} csrfToken={csrfToken} />
     } else if (currentTab === 'access') {
       panel = <AccessListsPanel snapshot={snapshot} csrfToken={csrfToken} />

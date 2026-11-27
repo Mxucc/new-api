@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object'
 }
@@ -60,6 +59,15 @@ export const AI_BRIDGE_ERROR_MESSAGE_KEYS: Record<string, string> = {
   admin_access_forbidden: 'Administrator access only',
   admin_console_unavailable:
     'The AI Bridge console is not enabled on this deployment',
+  unsupported_tool_compat_model:
+    'Tool compatibility only applies to /v1/responses GPT text models (gpt-*).',
+  missing_probe_api_key: 'Enter a Bearer API Key to probe the upstream model.',
+  invalid_probe_api_key: 'The API Key contains invalid header characters.',
+  invalid_tool_compat_scope:
+    'Enter * for all keys or a 16/64-character hex fingerprint.',
+  invalid_tool_compat_mode: 'Choose a valid tool compatibility mode.',
+  tool_compat_record_not_found:
+    'This trace record has rotated out of the buffer.',
 }
 
 export function resolveAiBridgeErrorMessageKey(

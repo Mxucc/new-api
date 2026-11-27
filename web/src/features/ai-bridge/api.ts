@@ -26,6 +26,9 @@ import type {
   AiBridgeListMutationResult,
   AiBridgeMutationResult,
   AiBridgeSnapshot,
+  AiBridgeToolCompatRecordDetail,
+  AiBridgeToolProbeRequest,
+  AiBridgeToolProbeResponse,
 } from './types'
 
 const BASE_PATH = '/ai-bridge/api'
@@ -126,4 +129,54 @@ export async function deleteAiBridgeListEntry(
     data: { id },
   })
   return response.data as AiBridgeListMutationResult
+}
+
+export async function fetchAiBridgeToolCompatRecord(
+  id: number
+): Promise<AiBridgeToolCompatRecordDetail> {
+  const response = await api.get(
+    `${BASE_PATH}/tool-compat/records/${id}`,
+    requestConfig()
+  )
+  return response.data as AiBridgeToolCompatRecordDetail
+}
+
+export async function runAiBridgeToolProbe(
+  csrfToken: string,
+  payload: AiBridgeToolProbeRequest
+): Promise<AiBridgeToolProbeResponse> {
+  const response = await api.post(
+    `${BASE_PATH}/tool-compat/probe`,
+    payload,
+    requestConfig(csrfToken, true)
+  )
+  return response.data as AiBridgeToolProbeResponse
+}
+
+export async function upsertAiBridgeToolMode(
+  csrfToken: string,
+  payload: {
+    key_scope?: string
+    api_key?: string
+    model: string
+    mode: string
+  }
+): Promise<AiBridgeMutationResult> {
+  const response = await api.put(
+    `${BASE_PATH}/tool-compat/modes`,
+    payload,
+    requestConfig(csrfToken, true)
+  )
+  return response.data as AiBridgeMutationResult
+}
+
+export async function clearAiBridgeToolModes(
+  csrfToken: string,
+  id?: string
+): Promise<{ ok: boolean; cleared: number }> {
+  const response = await api.delete(`${BASE_PATH}/tool-compat/modes`, {
+    ...requestConfig(csrfToken, true),
+    data: id ? { id } : {},
+  })
+  return response.data as { ok: boolean; cleared: number }
 }

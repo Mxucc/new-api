@@ -86,6 +86,14 @@ function buildPolicyRows(policies: AiBridgeControl['policies']): PolicyRow[] {
       label: AI_BRIDGE_POLICY_LABEL_KEYS.stream_event_stall_retry_enabled,
       ...policyState(policies.stream_event_stall_retry_enabled),
     },
+    ...(policies.responses_tool_compat_enabled !== undefined
+      ? [
+          {
+            label: AI_BRIDGE_POLICY_LABEL_KEYS.responses_tool_compat_enabled,
+            ...policyState(policies.responses_tool_compat_enabled),
+          },
+        ]
+      : []),
   ]
 }
 

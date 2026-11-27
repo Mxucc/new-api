@@ -77,6 +77,62 @@ function snapshot(overrides: Partial<AiBridgeSnapshot> = {}): AiBridgeSnapshot {
       event_capacity: 1_000,
       events: [],
     },
+    tool_compat: {
+      enabled: true,
+      configured_mode: 'auto',
+      async_scan_enabled: true,
+      session_wakeup_enabled: true,
+      stream_sniff_ms: 1_200,
+      eligible_requests: 18,
+      bridged_requests: 7,
+      restored_tool_calls: 11,
+      stream_retries: 2,
+      nonstream_retries: 1,
+      session_wakeups: 3,
+      async_scans: 4,
+      learned_modes_total: 1,
+      learned_modes: [
+        {
+          id: '*::gpt-5.4',
+          key_scope: '*',
+          key_masked: '全部 Key (*)',
+          model: 'gpt-5.4',
+          mode: 'xml_bridge',
+          source: 'async_scan',
+          detail: '4 步流式探测通过：自动启用 xml_bridge 调制输出',
+          updated_at_ms: 1_700_000_000_000,
+        },
+      ],
+      recent_records: [
+        {
+          id: 42,
+          kind: 'proxy',
+          timestamp_ms: 1_700_000_000_000,
+          key_masked: 'sk-test...9999',
+          key_fingerprint: '0123456789abcdef',
+          model: 'gpt-5.4',
+          mode_used: 'xml_bridge',
+          stream: true,
+          upstream_status: 200,
+          latency_ms: 185,
+          tool_names: ['exec'],
+          tool_calls_count: 1,
+          tool_calls_preview: [
+            {
+              type: 'custom_tool_call',
+              name: 'exec',
+              call_id: 'call_1',
+              payload_preview: 'pwd && ls',
+            },
+          ],
+          assistant_preview: '',
+          session_wakeup: true,
+          stream_retry: true,
+          ok: true,
+          error: '',
+        },
+      ],
+    },
     ...overrides,
   }
 }
@@ -121,6 +177,7 @@ const CONTROL: AiBridgeControl = {
     upstream_error_cooldown_enabled: true,
     upstream_502_cooldown_enabled: true,
     stream_event_stall_retry_enabled: false,
+    responses_tool_compat_enabled: true,
   },
   files: [],
 }
@@ -155,6 +212,21 @@ function mockReads(options: ReadOptions = {}) {
     }
     if (url === '/ai-bridge/api/control') {
       return Promise.resolve({ data: options.control ?? CONTROL })
+    }
+    if (url === '/ai-bridge/api/tool-compat/records/42') {
+      const snap = options.snapshot ?? snapshot()
+      return Promise.resolve({
+        data: {
+          summary: snap.tool_compat?.recent_records[0],
+          request_headers: { authorization: '[REDACTED]' },
+          client_request: { model: 'gpt-5.4', input: 'run pwd' },
+          upstream_request: { model: 'gpt-5.4', instructions: '<client_tool_call>' },
+          upstream_raw: 'event: response.completed\ndata: {}\n\n',
+          bridged_response: { id: 'resp_42', status: 'completed' },
+          tool_calls: [{ type: 'custom_tool_call', name: 'exec', payload: 'pwd && ls' }],
+          assistant_text: '',
+        },
+      })
     }
     return Promise.reject(new Error(`Unexpected request: ${url}`))
   }) as never)
@@ -330,5 +402,94 @@ describe('ai-bridge console', () => {
     renderConsole()
 
     expect(await screen.findByText('No events recorded yet')).toBeVisible()
+  })
+
+  it('probes GPT /v1/responses tool compatibility, rejects non-GPT models, and inspects full payloads', async () => {
+    router.search = { tab: 'tools' }
+    mockReads()
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        ok: true,
+        action: 'probe',
+        model: 'gpt-5.4',
+        recommended_mode: 'xml_bridge',
+        learned_saved: true,
+        record_id: 42,
+        latency_ms: 96,
+        stages: [
+          {
+            stage: 1,
+            mode_tested: 'passthrough',
+            upstream_status: 200,
+            latency_ms: 41,
+            called_tool: false,
+            denied_tool: true,
+            note: 'Upstream stripped tools',
+          },
+          {
+            stage: 2,
+            mode_tested: 'xml_bridge',
+            upstream_status: 200,
+            latency_ms: 55,
+            called_tool: true,
+            denied_tool: false,
+            note: 'XML bridge verified',
+          },
+        ],
+        tool_calls: [{ type: 'custom_tool_call', name: 'exec', payload: 'echo AIBRIDGE_EXEC_OK' }],
+        assistant_text: '',
+        turn2_assistant_text: null,
+        detail: '2-stage streaming probe succeeded with xml_bridge',
+      },
+    } as never)
+    const user = userEvent.setup()
+
+    renderConsole()
+
+    expect(await screen.findByText('Eligible GPT /responses')).toBeVisible()
+    expect(statCard('Restored tool calls')).toHaveTextContent('11')
+
+    // Rejects non-GPT model client-side before sending probe
+    const keyInput = screen.getByLabelText('Probe API Key')
+    const modelInput = screen.getAllByLabelText('GPT text model')[0]
+    await user.type(keyInput, 'sk-live-probe-key')
+    await user.clear(modelInput)
+    await user.type(modelInput, 'claude-sonnet-4-5')
+    await user.click(screen.getByRole('button', { name: 'Run tool probe' }))
+    expect(
+      screen.getByText('Enter a GPT text model starting with gpt-.')
+    ).toBeVisible()
+    expect(postSpy).not.toHaveBeenCalled()
+
+    // Accepts gpt-5.4 and sends CSRF header
+    await user.clear(modelInput)
+    await user.type(modelInput, 'gpt-5.4')
+    await user.click(screen.getByRole('button', { name: 'Run tool probe' }))
+
+    await waitFor(() => expect(postSpy).toHaveBeenCalledTimes(1))
+    expect(postSpy).toHaveBeenCalledWith(
+      '/ai-bridge/api/tool-compat/probe',
+      expect.objectContaining({
+        api_key: 'sk-live-probe-key',
+        model: 'gpt-5.4',
+        action: 'probe',
+      }),
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'X-AI-Bridge-CSRF': 'csrf-token-1',
+        }),
+      })
+    )
+    expect(await screen.findByText('Tool call verified')).toBeVisible()
+
+    // Opens full sanitized trace dialog
+    await user.click(screen.getByRole('button', { name: 'Inspect payload' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(
+      within(dialog).getByText('Full Request & Bridged Payload')
+    ).toBeVisible()
+    expect(
+      await within(dialog).findByText(/"authorization": "\[REDACTED\]"/)
+    ).toBeVisible()
   })
 })
