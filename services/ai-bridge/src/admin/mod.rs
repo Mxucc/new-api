@@ -591,9 +591,17 @@ async fn authenticate_new_api_token(
             AdminAuthError::Unavailable
         })?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        tracing::warn!(
+            status = %response.status(),
+            "new-api refused the presented dashboard token; the console session token is invalid or expired"
+        );
         return Err(AdminAuthError::Unauthorized);
     }
     if response.status() == reqwest::StatusCode::FORBIDDEN {
+        tracing::warn!(
+            status = %response.status(),
+            "new-api rejected the presented dashboard token; the account is not an administrator"
+        );
         return Err(AdminAuthError::Forbidden);
     }
     if !response.status().is_success() {
@@ -624,6 +632,20 @@ fn needs_csrf_binding(headers: &HeaderMap) -> bool {
     bearer_token(headers).is_none()
 }
 
+/// Which credential the request presented, for auth diagnostics only. It never
+/// carries the credential value itself.
+fn credential_source(headers: &HeaderMap) -> &'static str {
+    if bearer_token(headers).is_some() {
+        "bearer"
+    } else if external_auth_cookie(headers).is_some() {
+        "external_cookie"
+    } else if session_cookie(headers).is_some() {
+        "session_cookie"
+    } else {
+        "none"
+    }
+}
+
 async fn authorize_mutation(
     headers: &HeaderMap,
     config: &Config,
@@ -643,7 +665,17 @@ async fn authorize_mutation(
         .admin_session_secret
         .as_deref()
         .ok_or(AdminAuthError::Unavailable)?;
-    let cookie = auth_cookie(headers).ok_or(AdminAuthError::Unauthorized)?;
+    let cookie = match auth_cookie(headers) {
+        Some(cookie) => cookie,
+        None => {
+            tracing::warn!(
+                credential = credential_source(headers),
+                "ai-bridge admin mutation has no cookie credential to bind the CSRF token; \
+                 the dashboard console authenticates with a Bearer token instead"
+            );
+            return Err(AdminAuthError::Unauthorized);
+        }
+    };
     let provided = headers
         .get("x-ai-bridge-csrf")
         .and_then(|value| value.to_str().ok())
@@ -974,5 +1006,31 @@ mod tests {
         )]);
         assert!(needs_csrf_binding(&cookie_only));
         assert!(needs_csrf_binding(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn reports_which_credential_the_request_presented() {
+        assert_eq!(credential_source(&HeaderMap::new()), "none");
+        assert_eq!(
+            credential_source(&HeaderMap::from_iter([(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer dashboard.jwt"),
+            )])),
+            "bearer"
+        );
+        assert_eq!(
+            credential_source(&HeaderMap::from_iter([(
+                header::COOKIE,
+                HeaderValue::from_static("new_api_external_auth=dashboard.jwt"),
+            )])),
+            "external_cookie"
+        );
+        assert_eq!(
+            credential_source(&HeaderMap::from_iter([(
+                header::COOKIE,
+                HeaderValue::from_static("session=signed"),
+            )])),
+            "session_cookie"
+        );
     }
 }
