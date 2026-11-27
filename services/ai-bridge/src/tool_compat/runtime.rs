@@ -26,15 +26,12 @@ use crate::{
         log_proxy_request, record_retry_cooldown, record_upstream_auth_failure,
         response_from_upstream, retry_plan_for_upstream_request_error, sse_event_bytes,
         sse_frame_has_cyber_policy_error, sse_response, status_from_u16,
-        stream_response_with_optional_permit, upstream_error_event, upstream_request_headers,
-        upstream_response_error_event,
+        stream_response_with_optional_permit, upstream_error_event, upstream_response_error_event,
     },
     rate_limit::RateLimitPermit,
     tool_compat::{
         MAX_TRACE_CHARS,
-        probe::{
-            is_tool_rejection_error, parse_sse_frame_event_and_data, spawn_async_probe_if_unknown,
-        },
+        probe::{is_tool_rejection_error, parse_sse_frame_event_and_data},
         sanitize_headers_for_trace,
         transform::{
             MODE_FLATTEN, MODE_FUNCTION_WRAP, MODE_PASSTHROUGH, MODE_XML_BRIDGE, PreparedRequest,
@@ -351,27 +348,7 @@ pub async fn forward_gpt_responses_nonstream(
                 "在线请求已验证工具调用成功",
             );
         }
-    } else if is_auto
-        && !prep.catalog.is_empty()
-        && ctx.api_key.is_present()
-        && !state
-            .tool_compat
-            .has_learned_mode(ctx.api_key.hash(), &model)
-    {
-        let probe_headers = upstream_request_headers(
-            &ctx.headers,
-            &ctx.config.internal_header_prefix,
-            ctx.client_ip,
-        );
-        spawn_async_probe_if_unknown(
-            state.clone(),
-            probe_headers,
-            ctx.api_key.masked().to_owned(),
-            ctx.api_key.hash().to_owned(),
-            model.clone(),
-        );
     }
-
     let response_bytes = match serde_json::to_vec(&bridged) {
         Ok(vec) => Bytes::from(vec),
         Err(_) => upstream.body.clone(),
@@ -1602,25 +1579,6 @@ fn finalize_stream_observability(
                 "流式请求已验证工具调用成功",
             );
         }
-    } else if is_auto
-        && !prep.catalog.is_empty()
-        && ctx.api_key.is_present()
-        && !state
-            .tool_compat
-            .has_learned_mode(ctx.api_key.hash(), model)
-    {
-        let probe_headers = upstream_request_headers(
-            &ctx.headers,
-            &ctx.config.internal_header_prefix,
-            ctx.client_ip,
-        );
-        spawn_async_probe_if_unknown(
-            state.clone(),
-            probe_headers,
-            ctx.api_key.masked().to_owned(),
-            ctx.api_key.hash().to_owned(),
-            model.to_owned(),
-        );
     }
 
     state.tool_compat.push_record(

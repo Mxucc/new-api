@@ -1008,15 +1008,6 @@ const FIELD_META: &[FieldMeta] = &[
         TOOL_COMPAT_MODE_OPTIONS,
     ),
     field(
-        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN",
-        "未知模型异步工具扫描",
-        "工具",
-        "boolean",
-        None,
-        None,
-        BOOL_OPTIONS,
-    ),
-    field(
         "AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP",
         "拒答会话自动唤醒清洗",
         "工具",
@@ -1151,9 +1142,6 @@ fn config_value(config: &Config, key: &str) -> String {
         }
         "AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE" => {
             config.responses_tool_compat_mode.as_str().to_owned()
-        }
-        "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN" => {
-            config.responses_tool_compat_async_scan.to_string()
         }
         "AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP" => {
             config.responses_tool_compat_session_wakeup.to_string()

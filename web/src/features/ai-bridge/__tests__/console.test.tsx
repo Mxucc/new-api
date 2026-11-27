@@ -82,7 +82,6 @@ function snapshot(overrides: Partial<AiBridgeSnapshot> = {}): AiBridgeSnapshot {
     tool_compat: {
       enabled: true,
       configured_mode: 'auto',
-      async_scan_enabled: true,
       session_wakeup_enabled: true,
       stream_sniff_ms: 1_200,
       eligible_requests: 18,
@@ -91,7 +90,6 @@ function snapshot(overrides: Partial<AiBridgeSnapshot> = {}): AiBridgeSnapshot {
       stream_retries: 2,
       nonstream_retries: 1,
       session_wakeups: 3,
-      async_scans: 4,
       learned_modes_total: 1,
       learned_modes: [
         {
@@ -100,8 +98,8 @@ function snapshot(overrides: Partial<AiBridgeSnapshot> = {}): AiBridgeSnapshot {
           key_masked: '全部 Key (*)',
           model: 'gpt-5.4',
           mode: 'xml_bridge',
-          source: 'async_scan',
-          detail: '4 步流式探测通过：自动启用 xml_bridge 调制输出',
+          detail: '手工探针验证通过：xml_bridge 可恢复工具调用',
+          source: 'manual_probe',
           updated_at_ms: 1_700_000_000_000,
         },
       ],

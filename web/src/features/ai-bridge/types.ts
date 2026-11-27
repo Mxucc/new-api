@@ -84,7 +84,6 @@ export interface AiBridgeToolCompatRecordDetail {
 export interface AiBridgeToolCompatSnapshot {
   enabled: boolean
   configured_mode: string
-  async_scan_enabled: boolean
   session_wakeup_enabled: boolean
   stream_sniff_ms: number
   eligible_requests: number
@@ -93,7 +92,6 @@ export interface AiBridgeToolCompatSnapshot {
   stream_retries: number
   nonstream_retries: number
   session_wakeups: number
-  async_scans: number
   learned_modes_total: number
   learned_modes: AiBridgeLearnedToolMode[]
   recent_records: AiBridgeToolCompatRecordSummary[]

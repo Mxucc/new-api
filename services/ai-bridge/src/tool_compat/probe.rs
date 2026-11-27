@@ -1,14 +1,10 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{info, warn};
 use url::Url;
 
 use crate::{
@@ -27,7 +23,6 @@ use crate::{
     },
 };
 
-const ASYNC_STAGE_TIMEOUT: Duration = Duration::from_secs(12);
 const MANUAL_STAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Deserialize)]
@@ -663,107 +658,6 @@ async fn run_four_stage_probe(
             detail: "四阶段探测均未成功返回工具调用".to_owned(),
         }
     }
-}
-
-pub fn spawn_async_probe_if_unknown(
-    state: Arc<AppState>,
-    upstream_headers: HeaderMap,
-    api_key_masked: String,
-    api_key_hash: String,
-    model: String,
-) {
-    let config = state.config_snapshot();
-    if !config.responses_tool_compat_enabled
-        || !config.responses_tool_compat_async_scan
-        || config.responses_tool_compat_mode != crate::config::ToolCompatModeConfig::Auto
-        || !is_gpt_text_model(&model)
-        || state.tool_compat.has_learned_mode(&api_key_hash, &model)
-        || !state
-            .tool_compat
-            .try_claim_async_scan(&api_key_hash, &model)
-    {
-        return;
-    }
-
-    let Some(url) = responses_endpoint_url(&config.upstream_base_url) else {
-        return;
-    };
-    let client = state.client_snapshot();
-    state.tool_compat.inc_async_scan();
-
-    tokio::spawn(async move {
-        if state.tool_compat.has_learned_mode(&api_key_hash, &model) {
-            return;
-        }
-        let started = Instant::now();
-        let probe = run_four_stage_probe(
-            &client,
-            &url,
-            &upstream_headers,
-            &model,
-            "echo AIBRIDGE_ASYNC_PROBE",
-            ASYNC_STAGE_TIMEOUT,
-        )
-        .await;
-        let total_latency_ms = started.elapsed().as_millis() as u64;
-
-        if probe.ok && !probe.aborted_precheck {
-            state.tool_compat.record_learned_mode(
-                &api_key_hash,
-                &api_key_masked,
-                &model,
-                probe.recommended_mode,
-                "async_scan",
-                &probe.detail,
-            );
-            info!(
-                event = "tool_compat_async_scan_learned",
-                api_key_masked = %api_key_masked,
-                api_key_hash = %api_key_hash,
-                model = %model,
-                recommended_mode = probe.recommended_mode,
-                latency_ms = total_latency_ms,
-                stages = probe.stages.len(),
-                "asynchronous /v1/responses GPT tool compatibility scan learned model mode"
-            );
-        } else if probe.aborted_precheck {
-            warn!(
-                event = "tool_compat_async_scan_aborted",
-                api_key_masked = %api_key_masked,
-                api_key_hash = %api_key_hash,
-                model = %model,
-                detail = %probe.detail,
-                "asynchronous /v1/responses GPT tool compatibility scan stopped on precheck error"
-            );
-        }
-
-        let tool_names = collect_client_tools(&probe.client_request)
-            .into_iter()
-            .map(|t| t.name)
-            .collect();
-        let err_opt = (!probe.ok).then_some(probe.detail.as_str());
-        state.tool_compat.push_record(
-            "probe",
-            &api_key_masked,
-            &api_key_hash,
-            &model,
-            probe.recommended_mode,
-            true,
-            probe.final_outcome.upstream_status,
-            total_latency_ms,
-            tool_names,
-            sanitize_headers_for_trace(&upstream_headers),
-            probe.client_request,
-            probe.final_outcome.upstream_req,
-            &probe.final_outcome.upstream_raw,
-            probe.final_outcome.bridged_response,
-            probe.final_outcome.tool_calls,
-            &probe.final_outcome.assistant_text,
-            false,
-            probe.stages.len() > 1,
-            err_opt,
-        );
-    });
 }
 
 pub async fn execute_admin_tool_probe(

@@ -144,7 +144,6 @@ pub(crate) const ADMIN_EDITABLE_KEYS: &[&str] = &[
     "AI_BRIDGE_TOOL_FILTER_SCAN_LIMIT",
     "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ENABLED",
     "AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE",
-    "AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN",
     "AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP",
     "AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS",
 ];
@@ -218,7 +217,6 @@ pub struct Config {
     pub tool_filter_scan_limit: usize,
     pub responses_tool_compat_enabled: bool,
     pub responses_tool_compat_mode: ToolCompatModeConfig,
-    pub responses_tool_compat_async_scan: bool,
     pub responses_tool_compat_session_wakeup: bool,
     pub responses_tool_compat_stream_sniff_ms: u64,
 }
@@ -478,8 +476,6 @@ impl Config {
         let responses_tool_compat_mode = ToolCompatModeConfig::parse(
             &source.value_or("AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE", "auto"),
         )?;
-        let responses_tool_compat_async_scan =
-            source.bool("AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN", true)?;
         let responses_tool_compat_session_wakeup =
             source.bool("AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP", true)?;
         let responses_tool_compat_stream_sniff_ms =
@@ -610,7 +606,6 @@ impl Config {
             tool_filter_scan_limit,
             responses_tool_compat_enabled,
             responses_tool_compat_mode,
-            responses_tool_compat_async_scan,
             responses_tool_compat_session_wakeup,
             responses_tool_compat_stream_sniff_ms,
         })

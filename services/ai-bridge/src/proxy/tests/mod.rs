@@ -102,7 +102,6 @@ fn retry_test_config() -> Config {
         tool_filter_scan_limit: 1024,
         responses_tool_compat_enabled: true,
         responses_tool_compat_mode: crate::config::ToolCompatModeConfig::Auto,
-        responses_tool_compat_async_scan: false,
         responses_tool_compat_session_wakeup: true,
         responses_tool_compat_stream_sniff_ms: 1200,
     }

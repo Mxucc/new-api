@@ -122,8 +122,6 @@ export const AI_BRIDGE_FIELD_LABEL_KEYS: Record<string, string> = {
   AI_BRIDGE_TOOL_FILTER_SCAN_LIMIT: 'Tool filter scan limit (bytes)',
   AI_BRIDGE_RESPONSES_TOOL_COMPAT_ENABLED: 'Responses GPT tool compatibility',
   AI_BRIDGE_RESPONSES_TOOL_COMPAT_MODE: 'Responses tool compatibility mode',
-  AI_BRIDGE_RESPONSES_TOOL_COMPAT_ASYNC_SCAN:
-    'Asynchronous tool scan for unknown GPT models',
   AI_BRIDGE_RESPONSES_TOOL_COMPAT_SESSION_WAKEUP:
     'Automatic session wakeup for tool-refused turns',
   AI_BRIDGE_RESPONSES_TOOL_COMPAT_STREAM_SNIFF_MS:
@@ -151,7 +149,6 @@ export const AI_BRIDGE_TOOL_MODE_LABEL_KEYS: Record<string, string> = {
 export const AI_BRIDGE_TOOL_SOURCE_LABEL_KEYS: Record<string, string> = {
   manual: 'Manual override',
   manual_probe: 'Manual probe',
-  async_scan: 'Async scan',
   stream_denial_retry: 'Stream interception',
   stream_recovery: 'Stream recovery',
   live_denial_retry: 'Live refusal retry',

@@ -20,7 +20,6 @@ import {
   Activity,
   Eye,
   FlaskConical,
-  Radar,
   RefreshCw,
   Sparkles,
   Wrench,
@@ -79,7 +78,6 @@ import { AiBridgeStatCard } from './stat-card'
 const DEFAULT_TOOL_COMPAT: AiBridgeToolCompatSnapshot = {
   enabled: true,
   configured_mode: 'auto',
-  async_scan_enabled: true,
   session_wakeup_enabled: true,
   stream_sniff_ms: 1_200,
   eligible_requests: 0,
@@ -88,7 +86,6 @@ const DEFAULT_TOOL_COMPAT: AiBridgeToolCompatSnapshot = {
   stream_retries: 0,
   nonstream_retries: 0,
   session_wakeups: 0,
-  async_scans: 0,
   learned_modes_total: 0,
   learned_modes: [],
   recent_records: [],
@@ -258,11 +255,6 @@ export function ToolCompatPanel(props: ToolCompatPanelProps) {
       value: formatNumber(compat.session_wakeups, locale),
       icon: Sparkles,
     },
-    {
-      label: t('Async scans'),
-      value: formatNumber(compat.async_scans, locale),
-      icon: Radar,
-    },
   ]
 
   const actionOptions = [
@@ -299,7 +291,7 @@ export function ToolCompatPanel(props: ToolCompatPanelProps) {
           </p>
           <p className='text-muted-foreground text-xs'>
             {t(
-              'Asynchronous tool scanning, streaming lookahead interception, automatic XML/function bridging, and Codex session wakeup never touch /v1/chat/completions, image/audio/tts models, or non-GPT models.'
+              'Streaming lookahead interception, automatic XML/function bridging, and Codex session wakeup never touch /v1/chat/completions, image/audio/tts models, or non-GPT models.'
             )}
           </p>
         </div>
@@ -312,13 +304,6 @@ export function ToolCompatPanel(props: ToolCompatPanelProps) {
           <StatusBadge
             label={modeLabel(compat.configured_mode)}
             variant='info'
-            copyable={false}
-          />
-          <StatusBadge
-            label={t('Async scan: {{state}}', {
-              state: compat.async_scan_enabled ? t('Enabled') : t('Disabled'),
-            })}
-            variant={compat.async_scan_enabled ? 'success' : 'neutral'}
             copyable={false}
           />
           <StatusBadge

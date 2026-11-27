@@ -24,7 +24,6 @@ use crate::config::ToolCompatModeConfig;
 pub const MAX_LEARNED_MODES: usize = 2_048;
 pub const MAX_RECENT_RECORDS: usize = 60;
 pub const MAX_TRACE_CHARS: usize = 24_576;
-pub const ASYNC_SCAN_COOLDOWN_MS: u64 = 15 * 60 * 1_000;
 pub const WILDCARD_KEY_SCOPE: &str = "*";
 
 static BODY_GATE_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
@@ -175,7 +174,6 @@ pub struct ToolCompatRecordDetail {
 pub struct AdminToolCompatSnapshot {
     pub enabled: bool,
     pub configured_mode: &'static str,
-    pub async_scan_enabled: bool,
     pub session_wakeup_enabled: bool,
     pub stream_sniff_ms: u64,
     pub eligible_requests: u64,
@@ -184,7 +182,6 @@ pub struct AdminToolCompatSnapshot {
     pub stream_retries: u64,
     pub nonstream_retries: u64,
     pub session_wakeups: u64,
-    pub async_scans: u64,
     pub learned_modes_total: usize,
     pub learned_modes: Vec<LearnedToolModeEntry>,
     pub recent_records: Vec<ToolCompatRecordSummary>,
@@ -199,9 +196,7 @@ pub struct ToolCompatState {
     stream_retries: AtomicU64,
     nonstream_retries: AtomicU64,
     session_wakeups: AtomicU64,
-    async_scans: AtomicU64,
     learned_modes: DashMap<String, LearnedToolModeEntry>,
-    scan_cooldowns: DashMap<String, u64>,
     records: Mutex<VecDeque<ToolCompatRecordDetail>>,
 }
 
@@ -221,9 +216,7 @@ impl ToolCompatState {
             stream_retries: AtomicU64::new(0),
             nonstream_retries: AtomicU64::new(0),
             session_wakeups: AtomicU64::new(0),
-            async_scans: AtomicU64::new(0),
             learned_modes: DashMap::new(),
-            scan_cooldowns: DashMap::new(),
             records: Mutex::new(VecDeque::with_capacity(MAX_RECENT_RECORDS)),
         }
     }
@@ -260,13 +253,6 @@ impl ToolCompatState {
         }
 
         (transform::MODE_PASSTHROUGH, true)
-    }
-
-    pub fn has_learned_mode(&self, key_fingerprint: &str, model: &str) -> bool {
-        let specific_id = Self::entry_key(key_fingerprint, model);
-        let wildcard_id = Self::entry_key(WILDCARD_KEY_SCOPE, model);
-        self.learned_modes.contains_key(&specific_id)
-            || self.learned_modes.contains_key(&wildcard_id)
     }
 
     pub fn record_learned_mode(
@@ -320,28 +306,8 @@ impl ToolCompatState {
         } else {
             let n = self.learned_modes.len();
             self.learned_modes.clear();
-            self.scan_cooldowns.clear();
             n
         }
-    }
-
-    pub fn try_claim_async_scan(&self, key_fingerprint: &str, model: &str) -> bool {
-        let id = Self::entry_key(key_fingerprint, model);
-        let now = unix_time_millis();
-        if let Some(prev) = self.scan_cooldowns.get(&id)
-            && now.saturating_sub(*prev) < ASYNC_SCAN_COOLDOWN_MS
-        {
-            return false;
-        }
-        if self.scan_cooldowns.len() >= MAX_LEARNED_MODES {
-            self.scan_cooldowns
-                .retain(|_, ts| now.saturating_sub(*ts) < ASYNC_SCAN_COOLDOWN_MS);
-            if self.scan_cooldowns.len() >= MAX_LEARNED_MODES {
-                return false;
-            }
-        }
-        self.scan_cooldowns.insert(id, now);
-        true
     }
 
     pub fn inc_eligible(&self) {
@@ -369,10 +335,6 @@ impl ToolCompatState {
 
     pub fn inc_session_wakeup(&self) {
         self.session_wakeups.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_async_scan(&self) {
-        self.async_scans.fetch_add(1, Ordering::Relaxed);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -505,7 +467,6 @@ impl ToolCompatState {
         AdminToolCompatSnapshot {
             enabled: config.responses_tool_compat_enabled,
             configured_mode: config.responses_tool_compat_mode.as_str(),
-            async_scan_enabled: config.responses_tool_compat_async_scan,
             session_wakeup_enabled: config.responses_tool_compat_session_wakeup,
             stream_sniff_ms: config.responses_tool_compat_stream_sniff_ms,
             eligible_requests: self.eligible_requests.load(Ordering::Relaxed),
@@ -514,7 +475,6 @@ impl ToolCompatState {
             stream_retries: self.stream_retries.load(Ordering::Relaxed),
             nonstream_retries: self.nonstream_retries.load(Ordering::Relaxed),
             session_wakeups: self.session_wakeups.load(Ordering::Relaxed),
-            async_scans: self.async_scans.load(Ordering::Relaxed),
             learned_modes_total,
             learned_modes: learned,
             recent_records,
