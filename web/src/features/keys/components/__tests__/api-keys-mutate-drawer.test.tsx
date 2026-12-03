@@ -26,6 +26,7 @@ const { I18nextProvider, initReactI18next } = await import('react-i18next')
 const { QueryClient, QueryClientProvider } =
   await import('@tanstack/react-query')
 const { api } = await import('@/lib/api')
+const zhLocale = (await import('@/i18n/locales/zh.json')).default
 const { ApiKeysProvider } = await import('../api-keys-provider')
 const { ApiKeysMutateDrawer } = await import('../api-keys-mutate-drawer')
 
@@ -465,5 +466,44 @@ describe('API keys mutate drawer multiplier limit', () => {
       ratio_limit_enabled: true,
       max_group_ratio: 1.5,
     })
+  })
+
+  test('renders localized Chinese copy from zh.json inside the drawer', async () => {
+    installApiFixtures([])
+    const zhI18n = createInstance()
+    await zhI18n.use(initReactI18next).init({
+      lng: 'zh',
+      resources: { zh: zhLocale },
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    renderedDrawer = { queryClient }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <I18nextProvider i18n={zhI18n}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer open onOpenChange={() => undefined} />
+          </ApiKeysProvider>
+        </I18nextProvider>
+      </QueryClientProvider>
+    )
+
+    const ratioSwitch = await screen.findByRole('switch', { name: '倍率限制' })
+    expect(
+      screen.getByText(
+        '为此 API 密钥设置最大分组倍率限制，超出时自动停用或跳过高倍率分组'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText('Multiplier limit')).not.toBeInTheDocument()
+
+    fireEvent.click(ratioSwitch)
+    expect(await screen.findByText('最大分组倍率')).toBeVisible()
+    expect(
+      screen.getByText(
+        'Auto 仅会调度倍率不超过 1x 的分组（1/2 个候选分组可用）。'
+      )
+    ).toBeVisible()
   })
 })
