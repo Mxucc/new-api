@@ -119,3 +119,82 @@ func TestBuildServiceStatusWithoutTrafficReportsAvailable(t *testing.T) {
 		assert.Equal(t, ServiceStatusAvailable, cell.Status)
 	}
 }
+
+func TestBuildServiceStatusForBucketAvoidsHourlyZebraStriping(t *testing.T) {
+	now := time.Date(2026, 12, 4, 13, 37, 0, 0, time.UTC)
+	cases := []struct {
+		name            string
+		hours           int
+		wantCells       int
+		wantCellSeconds int64
+	}{
+		{name: "24h uses 24 1h cells", hours: 24, wantCells: 24, wantCellSeconds: 3600},
+		{name: "72h uses 36 2h cells", hours: 72, wantCells: 36, wantCellSeconds: 7200},
+		{name: "168h uses 42 4h cells", hours: 168, wantCells: 42, wantCellSeconds: 14400},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			windowStart, windowEnd, cellSeconds, cellCount := ServiceStatusWindow(tc.hours, 3600, now)
+			require.Equal(t, tc.wantCells, cellCount)
+			require.Equal(t, tc.wantCellSeconds, cellSeconds)
+			assert.Zero(t, cellSeconds%3600)
+			assert.Zero(t, windowStart%cellSeconds)
+			assert.Equal(t, now.Unix(), windowEnd)
+
+			var samples []ServiceStatusSample
+			for bucketTs := windowStart; bucketTs <= windowEnd; bucketTs += 3600 {
+				samples = append(samples, ServiceStatusSample{
+					Group:     "default",
+					Model:     "gpt-4.1",
+					BucketTs:  bucketTs,
+					Requests:  10,
+					Successes: 0,
+					LatencyMs: 5000,
+				})
+			}
+
+			view := BuildServiceStatusForBucket(samples, tc.hours, 3600, now)
+			require.Len(t, view.Cells, tc.wantCells)
+			assert.Equal(t, tc.wantCellSeconds, view.CellSeconds)
+			assert.Equal(t, windowStart, view.WindowStart)
+			assert.Equal(t, now.Unix(), view.WindowEnd)
+			assert.Equal(t, ServiceStatusUnavailable, view.Status)
+
+			for i, cell := range view.Cells {
+				assert.Equal(t, ServiceStatusUnavailable, cell.Status, "cell %d should not be an empty green stripe", i)
+				assert.Greater(t, cell.Requests, int64(0), "cell %d should aggregate at least one hourly bucket", i)
+			}
+
+			lastCell := view.Cells[len(view.Cells)-1]
+			assert.LessOrEqual(t, lastCell.Start, now.Unix())
+			assert.Greater(t, lastCell.Start+view.CellSeconds, now.Unix())
+		})
+	}
+}
+
+func TestBuildServiceStatusForBucketAlignsWindowBoundaries(t *testing.T) {
+	// Exact hour boundary: active bucket at 16:00 must land in the final cell.
+	exactHour := time.Date(2026, 12, 4, 16, 0, 0, 0, time.UTC)
+	windowStart, windowEnd, cellSeconds, cellCount := ServiceStatusWindow(24, 3600, exactHour)
+	require.Equal(t, 24, cellCount)
+	require.Equal(t, int64(3600), cellSeconds)
+	assert.Equal(t, exactHour.Add(-23*time.Hour).Unix(), windowStart)
+	assert.Equal(t, exactHour.Unix(), windowEnd)
+
+	view := BuildServiceStatusForBucket([]ServiceStatusSample{
+		{Group: "default", Model: "gpt-4.1", BucketTs: windowStart, Requests: 5, Successes: 0},
+		{Group: "default", Model: "gpt-4.1", BucketTs: exactHour.Unix(), Requests: 5, Successes: 5},
+	}, 24, 3600, exactHour)
+
+	require.Len(t, view.Cells, 24)
+	assert.Equal(t, int64(5), view.Cells[0].Requests)
+	assert.Equal(t, ServiceStatusUnavailable, view.Cells[0].Status)
+	assert.Equal(t, int64(5), view.Cells[23].Requests)
+	assert.Equal(t, ServiceStatusAvailable, view.Cells[23].Status)
+
+	// Sub-hour buckets (5min = 300s) keep 48 cells with cellSeconds aligned to 300s.
+	subHourView := BuildServiceStatusForBucket(nil, 24, 300, exactHour)
+	require.Len(t, subHourView.Cells, 48)
+	assert.Equal(t, int64(1800), subHourView.CellSeconds)
+}

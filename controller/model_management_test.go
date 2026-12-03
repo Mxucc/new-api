@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -55,6 +56,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	common.IsMasterNode = false
 	common.RedisEnabled, common.MemoryCacheEnabled = false, false
 	common.OptionMap = map[string]string{}
+	perfmetrics.Reset()
 	if kind == "sqlite" {
 		common.SQLitePath = isolatedDSN
 		isolatedDSN = "local"
@@ -85,6 +87,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 		common.IsMasterNode, common.SQLitePath = previousMaster, previousSQLite
 		common.RedisEnabled, common.MemoryCacheEnabled = previousRedis, previousMemory
 		common.SetDatabaseTypes(previousMain, previousLog)
+		perfmetrics.Reset()
 		connection, err := database.DB()
 		if err == nil {
 			require.NoError(t, connection.Close())

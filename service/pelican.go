@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -87,7 +88,13 @@ func ExtractPelicanHTML(output string) string {
 			trimmed = candidate
 		}
 	}
-	lower := strings.ToLower(trimmed)
+	buf := []byte(trimmed)
+	for i, ch := range buf {
+		if ch >= 'A' && ch <= 'Z' {
+			buf[i] = ch + ('a' - 'A')
+		}
+	}
+	lower := string(buf)
 	for _, opening := range []string{"<svg", "<!doctype", "<html", "<div"} {
 		if index := strings.Index(lower, opening); index > 0 {
 			trimmed = strings.TrimSpace(trimmed[index:])
@@ -143,91 +150,315 @@ func ScorePelicanOutput(output string) PelicanScore {
 	return score
 }
 
-// ChatCompletionOutput 取出站点对外返回（OpenAI 格式）的助手文本。
-// 非流式读 choices[].message.content，流式把 choices[].delta.content 逐段拼起来；
-// 两种形态都兼容 content 为字符串或分块数组，并把推理内容排除在外。
+type pelicanContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type pelicanResponsesItem struct {
+	Type    string `json:"type"`
+	Content any    `json:"content"`
+}
+
+type pelicanGeminiPart struct {
+	Text    string `json:"text"`
+	Thought bool   `json:"thought"`
+}
+
+type pelicanGeminiCandidate struct {
+	Content struct {
+		Parts []pelicanGeminiPart `json:"parts"`
+	} `json:"content"`
+}
+
+type pelicanGeminiEnvelope struct {
+	Candidates []pelicanGeminiCandidate `json:"candidates"`
+	Error      json.RawMessage          `json:"error"`
+}
+
+type pelicanStreamChunk struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Text    string `json:"text"`
+	Delta   any    `json:"delta"`
+	Choices []struct {
+		Delta struct {
+			Content any `json:"content"`
+		} `json:"delta"`
+	} `json:"choices"`
+	ContentBlock *pelicanContentBlock `json:"content_block"`
+	Response     *struct {
+		Output     []pelicanResponsesItem `json:"output"`
+		OutputText string                 `json:"output_text"`
+		Error      json.RawMessage        `json:"error"`
+	} `json:"response"`
+	Candidates []pelicanGeminiCandidate `json:"candidates"`
+	Error      json.RawMessage          `json:"error"`
+}
+
+func (chunk pelicanStreamChunk) errorMessage(currentEvent string) string {
+	if msg := pelicanErrorMessage(chunk.Error); msg != "" {
+		return msg
+	}
+	if chunk.Response != nil {
+		if msg := pelicanErrorMessage(chunk.Response.Error); msg != "" {
+			return msg
+		}
+	}
+	if (chunk.Type == "error" || currentEvent == "error") && strings.TrimSpace(chunk.Message) != "" {
+		return strings.TrimSpace(chunk.Message)
+	}
+	return ""
+}
+
+func pelicanErrorMessage(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var structured struct {
+		Message string `json:"message"`
+		Error   *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := common.Unmarshal(raw, &structured); err == nil {
+		if strings.TrimSpace(structured.Message) != "" {
+			return strings.TrimSpace(structured.Message)
+		}
+		if structured.Error != nil && strings.TrimSpace(structured.Error.Message) != "" {
+			return strings.TrimSpace(structured.Error.Message)
+		}
+	}
+	var text string
+	if err := common.Unmarshal(raw, &text); err == nil {
+		return strings.TrimSpace(text)
+	}
+	return ""
+}
+
+func pelicanResponsesOutputText(items []pelicanResponsesItem, fallback string) string {
+	var builder strings.Builder
+	for _, item := range items {
+		if item.Type != "" && item.Type != "message" {
+			continue
+		}
+		text, err := pelicanContentText(item.Content)
+		if err != nil {
+			continue
+		}
+		builder.WriteString(text)
+	}
+	if builder.Len() > 0 {
+		return builder.String()
+	}
+	return fallback
+}
+
+func pelicanGeminiPartsText(parts []pelicanGeminiPart) string {
+	var builder strings.Builder
+	for _, part := range parts {
+		if part.Thought {
+			continue
+		}
+		builder.WriteString(part.Text)
+	}
+	return builder.String()
+}
+
+// ChatCompletionOutput 取出探针响应里的助手文本，支持全部四种中转协议（JSON 与 SSE）：
+// OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini GenerateContent，
+// 并把推理分块排除在外。
 func ChatCompletionOutput(body []byte) (string, error) {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
 		return "", fmt.Errorf("pelican response is empty")
 	}
-	if strings.HasPrefix(trimmed, "data:") || strings.Contains(trimmed, "\ndata:") {
+	if strings.HasPrefix(trimmed, "data:") || strings.HasPrefix(trimmed, "event:") || strings.Contains(trimmed, "\ndata:") {
 		return chatCompletionStreamOutput(trimmed)
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var envelopes []pelicanGeminiEnvelope
+		if err := common.Unmarshal(body, &envelopes); err != nil {
+			return "", fmt.Errorf("parse pelican response: %w", err)
+		}
+		var builder strings.Builder
+		seenCandidate := false
+		for _, env := range envelopes {
+			if msg := pelicanErrorMessage(env.Error); msg != "" {
+				return "", fmt.Errorf("%s", msg)
+			}
+			if len(env.Candidates) > 0 {
+				seenCandidate = true
+				builder.WriteString(pelicanGeminiPartsText(env.Candidates[0].Content.Parts))
+			}
+		}
+		if !seenCandidate {
+			return "", fmt.Errorf("pelican response has no choices")
+		}
+		return builder.String(), nil
 	}
 
 	var payload struct {
+		Object  string `json:"object"`
+		Type    string `json:"type"`
+		Message string `json:"message"`
 		Choices []struct {
 			Message struct {
 				Content any `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
-		Error *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+		Output     []pelicanResponsesItem   `json:"output"`
+		OutputText string                   `json:"output_text"`
+		Content    []pelicanContentBlock    `json:"content"`
+		Candidates []pelicanGeminiCandidate `json:"candidates"`
+		Error      json.RawMessage          `json:"error"`
 	}
 	if err := common.Unmarshal(body, &payload); err != nil {
 		return "", fmt.Errorf("parse pelican response: %w", err)
 	}
-	if payload.Error != nil && payload.Error.Message != "" {
-		return "", fmt.Errorf("%s", payload.Error.Message)
+	if msg := pelicanErrorMessage(payload.Error); msg != "" {
+		return "", fmt.Errorf("%s", msg)
 	}
-	if len(payload.Choices) == 0 {
-		return "", fmt.Errorf("pelican response has no choices")
+	if payload.Type == "error" && strings.TrimSpace(payload.Message) != "" {
+		return "", fmt.Errorf("%s", strings.TrimSpace(payload.Message))
 	}
-	return pelicanContentText(payload.Choices[0].Message.Content)
+	if len(payload.Choices) > 0 {
+		return pelicanContentText(payload.Choices[0].Message.Content)
+	}
+	if len(payload.Output) > 0 || payload.Object == "response" || payload.OutputText != "" {
+		return pelicanResponsesOutputText(payload.Output, payload.OutputText), nil
+	}
+	if len(payload.Content) > 0 || payload.Type == "message" {
+		var builder strings.Builder
+		for _, block := range payload.Content {
+			if block.Type == "" || block.Type == "text" {
+				builder.WriteString(block.Text)
+			}
+		}
+		return builder.String(), nil
+	}
+	if len(payload.Candidates) > 0 {
+		return pelicanGeminiPartsText(payload.Candidates[0].Content.Parts), nil
+	}
+	return "", fmt.Errorf("pelican response has no choices")
 }
 
-// chatCompletionStreamOutput 把 SSE 里所有 delta.content 片段拼成完整输出。
+// chatCompletionStreamOutput 把 SSE 里所有正文增量拼成完整输出（兼容四种协议）。
 func chatCompletionStreamOutput(body string) (string, error) {
 	var builder strings.Builder
+	var responsesFallback strings.Builder
 	events := 0
+	currentEvent := ""
 	for line := range strings.SplitSeq(body, "\n") {
-		payload := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "data:"))
+		trimmedLine := strings.TrimSpace(line)
+		if trimmedLine == "" {
+			currentEvent = ""
+			continue
+		}
+		if eventName, ok := strings.CutPrefix(trimmedLine, "event:"); ok {
+			currentEvent = strings.TrimSpace(eventName)
+			continue
+		}
+		rawData, ok := strings.CutPrefix(trimmedLine, "data:")
+		if !ok {
+			continue
+		}
+		payload := strings.TrimSpace(rawData)
 		if payload == "" || payload == "[DONE]" || !strings.HasPrefix(payload, "{") {
 			continue
 		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content any `json:"content"`
-				} `json:"delta"`
-			} `json:"choices"`
-			Error *struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
+		var chunk pelicanStreamChunk
 		if err := common.UnmarshalJsonStr(payload, &chunk); err != nil {
 			continue
 		}
-		if chunk.Error != nil && chunk.Error.Message != "" {
-			return "", fmt.Errorf("%s", chunk.Error.Message)
+		if errMsg := chunk.errorMessage(currentEvent); errMsg != "" {
+			return "", fmt.Errorf("%s", errMsg)
 		}
-		if len(chunk.Choices) == 0 {
-			continue
+		eventType := chunk.Type
+		if eventType == "" {
+			eventType = currentEvent
 		}
-		text, err := pelicanContentText(chunk.Choices[0].Delta.Content)
-		if err != nil {
-			continue
+		switch {
+		case len(chunk.Choices) > 0:
+			text, err := pelicanContentText(chunk.Choices[0].Delta.Content)
+			if err != nil {
+				continue
+			}
+			events++
+			builder.WriteString(text)
+		case eventType == "response.output_text.delta":
+			if delta, ok := chunk.Delta.(string); ok {
+				events++
+				builder.WriteString(delta)
+			}
+		case eventType == "response.output_text.done":
+			events++
+			if chunk.Text != "" && responsesFallback.Len() == 0 {
+				responsesFallback.WriteString(chunk.Text)
+			}
+		case eventType == "response.completed" || eventType == "response.incomplete":
+			events++
+			if chunk.Response != nil && responsesFallback.Len() == 0 {
+				responsesFallback.WriteString(pelicanResponsesOutputText(chunk.Response.Output, chunk.Response.OutputText))
+			}
+		case strings.HasPrefix(eventType, "response."):
+			events++
+		case eventType == "content_block_start":
+			events++
+			if chunk.ContentBlock != nil && (chunk.ContentBlock.Type == "" || chunk.ContentBlock.Type == "text") {
+				builder.WriteString(chunk.ContentBlock.Text)
+			}
+		case eventType == "content_block_delta":
+			events++
+			if deltaMap, ok := chunk.Delta.(map[string]any); ok {
+				deltaType, _ := deltaMap["type"].(string)
+				if deltaType == "" || deltaType == "text_delta" {
+					if text, ok := deltaMap["text"].(string); ok {
+						builder.WriteString(text)
+					}
+				}
+			}
+		case eventType == "message_start" || eventType == "message_delta" || eventType == "message_stop" || eventType == "content_block_stop":
+			events++
+		case len(chunk.Candidates) > 0:
+			events++
+			builder.WriteString(pelicanGeminiPartsText(chunk.Candidates[0].Content.Parts))
 		}
-		events++
-		builder.WriteString(text)
 	}
 	if events == 0 {
 		return "", fmt.Errorf("pelican stream has no content")
 	}
+	if builder.Len() == 0 && responsesFallback.Len() > 0 {
+		return responsesFallback.String(), nil
+	}
 	return builder.String(), nil
 }
 
-// PelicanAnswerNote 说明这一条为什么没有可渲染的内容：把响应里的 finish_reason
-// 与 completion_tokens 报出来，而不是只留一句「模型没返回内容」。
+// PelicanAnswerNote 说明这一条为什么没有可渲染的内容：把响应里的停止原因与输出用量报出来，
+// 而不是只留一句「模型没返回内容」。
 // 会推理的模型最常见的情况就是把预算全花在思考上（finish_reason=length），正文空着。
 func PelicanAnswerNote(body []byte) string {
 	text := string(body)
 	note := "the answer carried no HTML"
-	if reason := pelicanLastField(text, "finish_reason"); reason != "" {
+	reason := pelicanLastField(text, "finish_reason")
+	if reason == "" {
+		reason = pelicanLastField(text, "stop_reason")
+	}
+	if reason == "" {
+		reason = pelicanLastField(text, "finishReason")
+	}
+	if reason != "" {
 		note += ", finish_reason=" + reason
 	}
-	if tokens := pelicanLastField(text, "completion_tokens"); tokens != "" {
+	tokens := pelicanLastField(text, "completion_tokens")
+	if tokens == "" {
+		tokens = pelicanLastField(text, "output_tokens")
+	}
+	if tokens == "" {
+		tokens = pelicanLastField(text, "candidatesTokenCount")
+	}
+	if tokens != "" {
 		note += ", completion_tokens=" + tokens
 	}
 	return note
@@ -254,7 +485,7 @@ func pelicanLastField(text, field string) string {
 	return rest[:end]
 }
 
-// pelicanContentText 把 content 字段还原成文本：字符串原样返回，分块数组只取 text。
+// pelicanContentText 把 content 字段还原成文本：字符串原样返回，分块数组只取正文块。
 func pelicanContentText(content any) (string, error) {
 	switch value := content.(type) {
 	case string:
@@ -264,6 +495,12 @@ func pelicanContentText(content any) (string, error) {
 		for _, part := range value {
 			chunk, ok := part.(map[string]any)
 			if !ok {
+				continue
+			}
+			if partType, hasType := chunk["type"].(string); hasType &&
+				partType != "" &&
+				partType != "text" &&
+				partType != "output_text" {
 				continue
 			}
 			if text, ok := chunk["text"].(string); ok {

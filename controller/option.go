@@ -99,6 +99,18 @@ func GetOptions(c *gin.Context) {
 		if isSensitiveKey {
 			continue
 		}
+		if k == model.PelicanTestConfigOption {
+			var parsed map[string]any
+			if err := common.UnmarshalJsonStr(value, &parsed); err != nil {
+				continue
+			}
+			delete(parsed, "magpie_token")
+			redacted, err := common.Marshal(parsed)
+			if err != nil {
+				continue
+			}
+			value = string(redacted)
+		}
 		options = append(options, &model.Option{
 			Key:   k,
 			Value: value,

@@ -47,6 +47,13 @@ func TestScorePelicanOutput(t *testing.T) {
 			wantVerdict: PelicanVerdictFailed,
 			wantHTML:    "",
 		},
+		{
+			name:        "multibyte casefold prefix preserves tag offset",
+			output:      "İ K 说明：<svg><g class=\"pelican\"></g><g class=\"bicycle\"></g></svg>",
+			wantScore:   65,
+			wantVerdict: PelicanVerdictDegraded,
+			wantHTML:    "<svg>",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -105,6 +112,82 @@ func TestChatCompletionOutput(t *testing.T) {
 	t.Run("stream without any content event is a failure", func(t *testing.T) {
 		_, err := ChatCompletionOutput([]byte("data: [DONE]"))
 		require.Error(t, err)
+	})
+
+	t.Run("openai responses json and sse", func(t *testing.T) {
+		got, err := ChatCompletionOutput([]byte(`{
+			"id":"resp_1","object":"response",
+			"output":[
+				{"type":"reasoning","content":[{"type":"reasoning_text","text":"thinking"}]},
+				{"type":"message","content":[{"type":"output_text","text":"<svg>"},{"type":"output_text","text":"</svg>"}]}
+			]
+		}`))
+		require.NoError(t, err)
+		assert.Equal(t, "<svg></svg>", got)
+
+		sse := strings.Join([]string{
+			`event: response.created`,
+			`data: {"type":"response.created"}`,
+			`event: response.output_text.delta`,
+			`data: {"type":"response.output_text.delta","delta":"<svg>"}`,
+			`event: response.output_text.delta`,
+			`data: {"type":"response.output_text.delta","delta":"<animate/></svg>"}`,
+			`event: response.output_text.done`,
+			`data: {"type":"response.output_text.done","text":"<svg><animate/></svg>"}`,
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"<svg><animate/></svg>"}]}]}}`,
+		}, "\n")
+		got, err = ChatCompletionOutput([]byte(sse))
+		require.NoError(t, err)
+		assert.Equal(t, "<svg><animate/></svg>", got)
+	})
+
+	t.Run("anthropic messages json and sse", func(t *testing.T) {
+		got, err := ChatCompletionOutput([]byte(`{
+			"id":"msg_1","type":"message","role":"assistant",
+			"content":[
+				{"type":"thinking","thinking":"plan"},
+				{"type":"text","text":"<svg>pelican</svg>"}
+			]
+		}`))
+		require.NoError(t, err)
+		assert.Equal(t, "<svg>pelican</svg>", got)
+
+		sse := strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_1"}}`,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"<svg>"}}`,
+			`event: content_block_delta`,
+			`data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"</svg>"}}`,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+		}, "\n")
+		got, err = ChatCompletionOutput([]byte(sse))
+		require.NoError(t, err)
+		assert.Equal(t, "<svg></svg>", got)
+	})
+
+	t.Run("gemini json and sse skip thought parts", func(t *testing.T) {
+		got, err := ChatCompletionOutput([]byte(`{
+			"candidates":[{"content":{"role":"model","parts":[
+				{"thought":true,"text":"internal chain"},
+				{"text":"<svg>bike</svg>"}
+			]}}]
+		}`))
+		require.NoError(t, err)
+		assert.Equal(t, "<svg>bike</svg>", got)
+
+		sse := strings.Join([]string{
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"think"}]}}]}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"<svg>"}]}}]}`,
+			`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"</svg>"}]}}]}`,
+		}, "\n\n")
+		got, err = ChatCompletionOutput([]byte(sse))
+		require.NoError(t, err)
+		assert.Equal(t, "<svg></svg>", got)
 	})
 }
 

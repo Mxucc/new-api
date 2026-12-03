@@ -59,6 +59,10 @@ type channelTestOptions struct {
 	// StreamCaptureBytes 是流式探针最多读回多少字节；0 表示沿用默认的 8KB 日志上限。
 	// 鹈鹕测智要把整段输出拼回来打分，需要比日志大得多的上限。
 	StreamCaptureBytes int64
+	// Group 指定本次探针使用的分组上下文；为空时沿用测试账号自己的分组。
+	Group string
+	// AllowUnpricedModel 为真时允许尚未配置价格的模型继续探测（按免费模型兜底记账）。
+	AllowUnpricedModel bool
 }
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
@@ -232,7 +236,16 @@ func testChannelWithOptions(ctx context.Context, channel *model.Channel, testUse
 	c.Set("channel", channel.Type)
 	c.Set("base_url", channel.GetBaseURL())
 	group, _ := model.GetUserGroup(testUserID, false)
+	if trimmedGroup := strings.TrimSpace(opts.Group); trimmedGroup != "" {
+		group = trimmedGroup
+	}
 	c.Set("group", group)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
+	if opts.AllowUnpricedModel {
+		userSetting, _ := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting)
+		userSetting.AcceptUnsetRatioModel = true
+		common.SetContextKey(c, constant.ContextKeyUserSetting, userSetting)
+	}
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, testModel)
 	if newAPIError != nil {
@@ -306,6 +319,7 @@ func testChannelWithOptions(ctx context.Context, channel *model.Channel, testUse
 	}
 
 	info.IsChannelTest = true
+	info.DisablePing = true
 	info.InitChannelMeta(c)
 
 	err = attachTestBillingRequestInput(info, request)
@@ -363,11 +377,18 @@ func testChannelWithOptions(ctx context.Context, channel *model.Channel, testUse
 
 	priceData, err := helper.ModelPriceHelper(c, info, 0, request.GetTokenCountMeta())
 	if err != nil {
-		return testResult{
-			context:     c,
-			localErr:    err,
-			newAPIError: types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest)),
+		if !opts.AllowUnpricedModel {
+			return testResult{
+				context:     c,
+				localErr:    err,
+				newAPIError: types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest)),
+			}
 		}
+		priceData = hosttypes.PriceData{
+			FreeModel:      true,
+			GroupRatioInfo: helper.HandleGroupRatio(c, info),
+		}
+		info.PriceData = priceData
 	}
 
 	adaptor.Init(info)
@@ -821,11 +842,15 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 			}
 		case constant.EndpointTypeOpenAIResponse:
 			// 返回 OpenAIResponsesRequest
-			return &dto.OpenAIResponsesRequest{
+			req := &dto.OpenAIResponsesRequest{
 				Model:  model,
 				Input:  testResponsesInput,
 				Stream: lo.ToPtr(isStream),
 			}
+			if opts.MaxTokens > 0 {
+				req.MaxOutputTokens = lo.ToPtr(opts.MaxTokens)
+			}
+			return req
 		case constant.EndpointTypeOpenAIResponseCompact:
 			// 返回 OpenAIResponsesCompactionRequest
 			return &dto.OpenAIResponsesCompactionRequest{
@@ -898,11 +923,15 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 
 	// Responses-only models (e.g. codex series)
 	if strings.Contains(strings.ToLower(model), "codex") {
-		return &dto.OpenAIResponsesRequest{
+		req := &dto.OpenAIResponsesRequest{
 			Model:  model,
 			Input:  testResponsesInput,
 			Stream: lo.ToPtr(isStream),
 		}
+		if opts.MaxTokens > 0 {
+			req.MaxOutputTokens = lo.ToPtr(opts.MaxTokens)
+		}
+		return req
 	}
 
 	// Chat/Completion 请求 - 返回 GeneralOpenAIRequest

@@ -1,7 +1,6 @@
 package perfmetrics
 
 import (
-	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -17,23 +16,26 @@ func flushLoop() {
 		if !setting.Enabled {
 			continue
 		}
-		flushCompletedBuckets()
+		FlushAll()
 		cleanupExpiredMetrics(setting.RetentionDays)
 	}
 }
 
-func flushCompletedBuckets() {
+// FlushAll persists all non-empty in-memory buckets, including the active
+// bucket, and removes empty entries strictly older than the current bucket.
+func FlushAll() {
+	if model.DB == nil {
+		return
+	}
 	currentBucket := bucketStart(time.Now().Unix())
 	hotBuckets.Range(func(key, value any) bool {
 		k := key.(bucketKey)
-		if k.bucketTs >= currentBucket {
-			return true
-		}
-
 		bucket := value.(*atomicBucket)
 		drained := bucket.drain()
 		if drained.requestCount == 0 {
-			deleteOldEmptyBucket(k, key)
+			if k.bucketTs < currentBucket && bucket.requestCount.Load() == 0 {
+				hotBuckets.Delete(key)
+			}
 			return true
 		}
 
@@ -55,15 +57,11 @@ func flushCompletedBuckets() {
 			return true
 		}
 
-		deleteOldEmptyBucket(k, key)
+		if k.bucketTs < currentBucket && bucket.requestCount.Load() == 0 {
+			hotBuckets.Delete(key)
+		}
 		return true
 	})
-}
-
-func deleteOldEmptyBucket(k bucketKey, rawKey any) {
-	if k.bucketTs < bucketStart(time.Now().Add(-24*time.Hour).Unix()) {
-		hotBuckets.Delete(rawKey)
-	}
 }
 
 func cleanupExpiredMetrics(retentionDays int) {
@@ -74,24 +72,4 @@ func cleanupExpiredMetrics(retentionDays int) {
 	if err := model.DeletePerfMetricsBefore(cutoff); err != nil {
 		common.SysError(common.LogText("failed to cleanup expired perf metrics: %s", err.Error()))
 	}
-}
-
-func redisCounters(values map[string]string) counters {
-	return counters{
-		requestCount:   parseRedisInt(values["req"]),
-		successCount:   parseRedisInt(values["ok"]),
-		totalLatencyMs: parseRedisInt(values["lat"]),
-		ttftSumMs:      parseRedisInt(values["ttft"]),
-		ttftCount:      parseRedisInt(values["ttft_n"]),
-		outputTokens:   parseRedisInt(values["out"]),
-		generationMs:   parseRedisInt(values["gen_ms"]),
-	}
-}
-
-func parseRedisInt(value string) int64 {
-	if value == "" {
-		return 0
-	}
-	parsed, _ := strconv.ParseInt(value, 10, 64)
-	return parsed
 }

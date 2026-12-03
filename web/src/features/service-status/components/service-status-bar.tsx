@@ -50,7 +50,14 @@ export function ServiceStatusBar(props: ServiceStatusBarProps) {
       className='flex w-full items-end gap-[2px]'
     >
       {filledCells.map((cell, index) => {
-        const detail = `${formatTimestampRelative(cell.start, 'seconds', locale)} · ${formatUptimePct(cell.success_rate)} · ${t('{{count}} requests', { count: formatNumber(cell.requests) })}`
+        const range = formatTimestampRelative(cell.start, 'seconds', locale)
+        const requestsLabel = t('{{count}} requests', {
+          count: formatNumber(cell.requests, locale),
+        })
+        const detail =
+          cell.requests > 0
+            ? `${range} · ${formatUptimePct(cell.success_rate)} · ${requestsLabel}`
+            : `${range} · ${requestsLabel}`
         return (
           <span
             key={cell.start}

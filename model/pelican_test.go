@@ -1,6 +1,9 @@
 package model
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -55,32 +58,138 @@ func TestSavePelicanTestResultKeepsTheNewestPerPair(t *testing.T) {
 		Status:    "success",
 		Verdict:   "poor",
 		Score:     30,
+		Output:    "<svg id=\"vip\"></svg>",
 		CreatedAt: 1700000800,
 	}))
+	// default 分组再写满一轮：不能把 vip 分组的同模型记录或动画源码裁掉。
+	for i := range pelicanRetentionPerModel + 5 {
+		require.NoError(t, SavePelicanTestResult(&PelicanTestResult{
+			ModelName: "gpt-4.1",
+			Group:     "default",
+			Status:    "success",
+			Verdict:   "healthy",
+			Score:     500 + i,
+			Output:    "<svg id=\"default\"></svg>",
+			CreatedAt: int64(1700001000 + i),
+		}))
+	}
 	require.NoError(t, SavePelicanTestResult(&PelicanTestResult{
 		ModelName: "claude-opus",
 		Group:     "default",
 		Status:    "failed",
 		Verdict:   "failed",
 		Error:     "upstream 502",
-		CreatedAt: 1700000900,
+		CreatedAt: 1700002000,
 	}))
 
-	var stored int64
-	require.NoError(t, DB.Model(&PelicanTestResult{}).Where("model_name = ?", "gpt-4.1").Count(&stored).Error)
-	assert.Equal(t, int64(pelicanRetentionPerModel), stored)
+	var storedDefault, storedVIP int64
+	require.NoError(t, DB.Model(&PelicanTestResult{}).Where("model_name = ? AND "+commonGroupCol+" = ?", "gpt-4.1", "default").Count(&storedDefault).Error)
+	require.NoError(t, DB.Model(&PelicanTestResult{}).Where("model_name = ? AND "+commonGroupCol+" = ?", "gpt-4.1", "vip").Count(&storedVIP).Error)
+	assert.Equal(t, int64(pelicanRetentionPerModel), storedDefault)
+	assert.Equal(t, int64(1), storedVIP)
 
 	latest, err := GetLatestPelicanResults()
 	require.NoError(t, err)
 	require.Len(t, latest, 3)
-	// default 分组的最新一次是最后写入的那条，分数等于最后一次的序号。
-	assert.Equal(t, pelicanRetentionPerModel+4, latest[PelicanProbeTarget{Group: "default", Model: "gpt-4.1"}].Score)
-	// 另一个分组只留自己的记录，不会被同模型的大批记录带走。
-	assert.Equal(t, 30, latest[PelicanProbeTarget{Group: "vip", Model: "gpt-4.1"}].Score)
+	// default 分组的最新一次是最后写入的那条。
+	assert.Equal(t, 500+pelicanRetentionPerModel+4, latest[PelicanProbeTarget{Group: "default", Model: "gpt-4.1"}].Score)
+	// 另一个分组独立保留自己的记录与预览源码，不会被同模型的大批记录带走。
+	vipLatest := latest[PelicanProbeTarget{Group: "vip", Model: "gpt-4.1"}]
+	require.NotNil(t, vipLatest)
+	assert.Equal(t, 30, vipLatest.Score)
+	assert.Equal(t, "<svg id=\"vip\"></svg>", vipLatest.Output)
 	claude := latest[PelicanProbeTarget{Group: "default", Model: "claude-opus"}]
 	require.NotNil(t, claude)
 	assert.Equal(t, "failed", claude.Verdict)
 	assert.Equal(t, "upstream 502", claude.Error)
+}
+
+func TestSavePelicanTestResultDeduplicatesMagpieRowsAndQueriesBaseline(t *testing.T) {
+	resetPelicanResults(t)
+
+	ts, err := GetLatestPelicanTimestamp()
+	require.NoError(t, err)
+	assert.Zero(t, ts)
+
+	first := &PelicanTestResult{
+		ModelName:      "gpt-6-astra",
+		Group:          "vip",
+		Status:         "success",
+		Verdict:        "healthy",
+		Score:          95,
+		CreatedAt:      1700001000,
+		ObservedAt:     1700000500,
+		Source:         PelicanSourceMagpie,
+		MagpieResultId: "res-1",
+		PromptHash:     "hash-a",
+	}
+	require.NoError(t, SavePelicanTestResult(first))
+	require.NotZero(t, first.Id)
+
+	// 同一分组/模型/题面且 MagpieResultId 或 ObservedAt 相同：跳过重复落库并回填原主键。
+	dupByID := &PelicanTestResult{
+		ModelName:      "gpt-6-astra",
+		Group:          "vip",
+		Status:         "success",
+		Verdict:        "healthy",
+		Score:          95,
+		CreatedAt:      1700001060,
+		ObservedAt:     1700000500,
+		Source:         PelicanSourceMagpie,
+		MagpieResultId: "res-1",
+		PromptHash:     "hash-a",
+	}
+	require.NoError(t, SavePelicanTestResult(dupByID))
+	assert.Equal(t, first.Id, dupByID.Id)
+	assert.Equal(t, first.CreatedAt, dupByID.CreatedAt)
+
+	dupByObserved := &PelicanTestResult{
+		ModelName:  "gpt-6-astra",
+		Group:      "vip",
+		Status:     "success",
+		Verdict:    "healthy",
+		Score:      95,
+		CreatedAt:  1700001120,
+		ObservedAt: 1700000500,
+		Source:     PelicanSourceMagpie,
+		PromptHash: "hash-a",
+	}
+	require.NoError(t, SavePelicanTestResult(dupByObserved))
+	assert.Equal(t, first.Id, dupByObserved.Id)
+
+	var count int64
+	require.NoError(t, DB.Model(&PelicanTestResult{}).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+
+	// 新一轮观测时间不同：正常落库。
+	second := &PelicanTestResult{
+		ModelName:      "gpt-6-astra",
+		Group:          "vip",
+		Status:         "success",
+		Verdict:        "degraded",
+		Score:          60,
+		CreatedAt:      1700003000,
+		ObservedAt:     1700002500,
+		Source:         PelicanSourceMagpie,
+		MagpieResultId: "res-2",
+		PromptHash:     "hash-a",
+	}
+	require.NoError(t, SavePelicanTestResult(second))
+	assert.NotEqual(t, first.Id, second.Id)
+
+	ts, err = GetLatestPelicanTimestamp()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1700003000), ts)
+
+	successes, err := GetPelicanSuccessfulResults(1700002000)
+	require.NoError(t, err)
+	require.Len(t, successes, 1)
+	assert.Equal(t, int64(1700002500), successes[0].ObservedAt)
+
+	baseline, err := GetPelicanBaselineBefore(1700001500)
+	require.NoError(t, err)
+	require.Contains(t, baseline, PelicanProbeTarget{Group: "vip", Model: "gpt-6-astra"})
+	assert.Equal(t, first.Id, baseline[PelicanProbeTarget{Group: "vip", Model: "gpt-6-astra"}].Id)
 }
 
 func TestGetPelicanProbeTargetsReturnsEnabledPairsInPriorityOrder(t *testing.T) {
@@ -267,7 +376,16 @@ func TestPelicanMagpieAddressAndGroupValidation(t *testing.T) {
 
 func TestPelicanMagpieStateRoundTripsAndIgnoresBrokenJSON(t *testing.T) {
 	require.NoError(t, DB.AutoMigrate(&Option{}))
-	t.Cleanup(func() { setPelicanOption(t, PelicanMagpieStateOption, "") })
+	common.OptionMapRWMutex.Lock()
+	savedMap := common.OptionMap
+	common.OptionMap = nil
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = savedMap
+		common.OptionMapRWMutex.Unlock()
+		setPelicanOption(t, PelicanMagpieStateOption, "")
+	})
 
 	require.NoError(t, UpdatePelicanMagpieState("default", func(state *PelicanMagpieState) {
 		state.MagpieGroup = "never-stuck"
@@ -342,4 +460,150 @@ func TestDeletePelicanTestResultsScopesToThePair(t *testing.T) {
 	require.Error(t, err)
 	require.NoError(t, DB.Find(&left).Error)
 	assert.Len(t, left, 1)
+}
+
+func TestPelicanMultiDatabaseCompatibility(t *testing.T) {
+	for _, dialect := range []struct{ name, env string }{
+		{"sqlite", ""},
+		{"mysql", "TEST_MYSQL_DSN"},
+		{"postgres", "TEST_POSTGRES_DSN"},
+	} {
+		t.Run(dialect.name, func(t *testing.T) {
+			dsn := ""
+			if dialect.env != "" {
+				dsn = strings.TrimSpace(os.Getenv(dialect.env))
+				if dsn == "" {
+					t.Skip(dialect.env + " is not configured")
+				}
+			}
+			t.Setenv("SQL_DSN", dsn)
+			oldDB, oldPath, oldMaster, oldRedis := DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled
+			oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+			common.SQLitePath = filepath.Join(t.TempDir(), "pelican_compat.db")
+			common.IsMasterNode = false
+			common.RedisEnabled = false
+			t.Cleanup(func() {
+				DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled = oldDB, oldPath, oldMaster, oldRedis
+				common.SetDatabaseTypes(oldType, oldLogType)
+				initCol()
+			})
+
+			require.NoError(t, InitDB())
+			sqlDB, err := DB.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+
+			versionQuery := "SELECT version()"
+			if dialect.name == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, DB.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("database version (%s): %s", dialect.name, version)
+
+			_ = DB.Migrator().DropTable(&PelicanTestResult{})
+			t.Cleanup(func() { _ = DB.Migrator().DropTable(&PelicanTestResult{}) })
+
+			// 1. Fresh AutoMigrate + pre-existing legacy row + idempotent re-migration.
+			require.NoError(t, DB.AutoMigrate(&PelicanTestResult{}))
+			legacy := &PelicanTestResult{
+				ModelName: "legacy-model",
+				Group:     "legacy",
+				Status:    "success",
+				Verdict:   "healthy",
+				Score:     88,
+				Output:    "<svg id=\"legacy\"></svg>",
+				CreatedAt: 1700000010,
+			}
+			require.NoError(t, DB.Create(legacy).Error)
+			require.NoError(t, DB.AutoMigrate(&PelicanTestResult{}))
+			require.NoError(t, DB.AutoMigrate(&PelicanTestResult{}))
+
+			loadedLegacy, err := GetPelicanTestResultById(legacy.Id)
+			require.NoError(t, err)
+			assert.Equal(t, "<svg id=\"legacy\"></svg>", loadedLegacy.Output)
+
+			// 2. Per-(group, model_name) retention & output pruning across SQLite, MySQL, and PostgreSQL.
+			require.NoError(t, SavePelicanTestResult(&PelicanTestResult{
+				ModelName: "gpt-4.1",
+				Group:     "vip",
+				Status:    "success",
+				Verdict:   "poor",
+				Score:     35,
+				Output:    "<svg id=\"vip-keep\"></svg>",
+				CreatedAt: 1700000100,
+			}))
+			for i := range pelicanRetentionPerModel + 3 {
+				require.NoError(t, SavePelicanTestResult(&PelicanTestResult{
+					ModelName:  "gpt-4.1",
+					Group:      "default",
+					Status:     "success",
+					Verdict:    "healthy",
+					Score:      100 + i,
+					Output:     "<svg id=\"default\"></svg>",
+					CreatedAt:  int64(1700001000 + i),
+					ObservedAt: int64(1700000900 + i),
+					PromptHash: "hash-v1",
+				}))
+			}
+
+			var defaultCount, vipCount, defaultWithOutput int64
+			require.NoError(t, DB.Model(&PelicanTestResult{}).Where("model_name = ? AND "+commonGroupCol+" = ?", "gpt-4.1", "default").Count(&defaultCount).Error)
+			require.NoError(t, DB.Model(&PelicanTestResult{}).Where("model_name = ? AND "+commonGroupCol+" = ?", "gpt-4.1", "vip").Count(&vipCount).Error)
+			require.NoError(t, DB.Model(&PelicanTestResult{}).Where("model_name = ? AND "+commonGroupCol+" = ? AND output <> ''", "gpt-4.1", "default").Count(&defaultWithOutput).Error)
+			assert.Equal(t, int64(pelicanRetentionPerModel), defaultCount)
+			assert.Equal(t, int64(1), vipCount)
+			assert.Equal(t, int64(pelicanPreviewRetention), defaultWithOutput)
+
+			latest, err := GetLatestPelicanResults()
+			require.NoError(t, err)
+			vipRow := latest[PelicanProbeTarget{Group: "vip", Model: "gpt-4.1"}]
+			require.NotNil(t, vipRow)
+			assert.Equal(t, "<svg id=\"vip-keep\"></svg>", vipRow.Output)
+
+			// 3. Magpie deduplication, timestamp, baseline, and history queries.
+			magpieRow := &PelicanTestResult{
+				ModelName:      "claude-sonnet",
+				Group:          "pro",
+				Status:         "success",
+				Verdict:        "healthy",
+				Score:          96,
+				CreatedAt:      1700005000,
+				ObservedAt:     1700004800,
+				Source:         PelicanSourceMagpie,
+				MagpieResultId: "mp-42",
+				PromptHash:     "hash-v1",
+			}
+			require.NoError(t, SavePelicanTestResult(magpieRow))
+			dup := *magpieRow
+			dup.Id = 0
+			dup.CreatedAt = 1700005060
+			require.NoError(t, SavePelicanTestResult(&dup))
+			assert.Equal(t, magpieRow.Id, dup.Id)
+
+			latestTs, err := GetLatestPelicanTimestamp()
+			require.NoError(t, err)
+			assert.Equal(t, int64(1700005000), latestTs)
+
+			recentSuccesses, err := GetPelicanSuccessfulResults(1700004500)
+			require.NoError(t, err)
+			require.Len(t, recentSuccesses, 1)
+			assert.Equal(t, "pro", recentSuccesses[0].Group)
+			assert.Equal(t, int64(1700004800), recentSuccesses[0].ObservedAt)
+
+			baseline, err := GetPelicanBaselineBefore(1700000200)
+			require.NoError(t, err)
+			assert.Contains(t, baseline, PelicanProbeTarget{Group: "vip", Model: "gpt-4.1"})
+			assert.NotContains(t, baseline, PelicanProbeTarget{Group: "pro", Model: "claude-sonnet"})
+
+			history, err := GetPelicanTestHistory("pro", "claude-sonnet", 10)
+			require.NoError(t, err)
+			require.Len(t, history, 1)
+			assert.Equal(t, 96, history[0].Score)
+
+			removed, err := DeletePelicanTestResults("pro", "claude-sonnet")
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), removed)
+		})
+	}
 }

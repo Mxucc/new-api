@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -100,32 +103,74 @@ func TestPelicanStripWindowsCarriesTheLastSuccessIntoUnsampledCells(t *testing.T
 	now := int64(1_800_000_000)
 	interval := 60 // 24 格
 	cellCount := model.PelicanStripCellsFor(interval)
-	cellSeconds := int64(model.PelicanStripHours*3600) / int64(cellCount)
+	windowSeconds := int64(model.PelicanStripHours * 3600)
+	cellSeconds := windowSeconds / int64(cellCount)
+	windowStart := now - windowSeconds
 	target := model.PelicanProbeTarget{Group: "default", Model: "gpt-4.1"}
-	success := model.PelicanTestResult{
+	baseline := model.PelicanTestResult{
 		Id:        1,
 		Group:     "default",
 		ModelName: "gpt-4.1",
 		Status:    "success",
 		Verdict:   "healthy",
-		Score:     92,
-		CreatedAt: now - cellSeconds/2,
+		Score:     90,
+		CreatedAt: windowStart - 300,
+	}
+	sampled := model.PelicanTestResult{
+		Id:        2,
+		Group:     "default",
+		ModelName: "gpt-4.1",
+		Status:    "success",
+		Verdict:   "healthy",
+		Score:     95,
+		CreatedAt: windowStart + 5*cellSeconds + cellSeconds/2,
 	}
 
 	cells := pelicanStripWindows(
 		[]model.PelicanProbeTarget{target},
 		interval,
-		[]model.PelicanTestResult{success},
-		map[model.PelicanProbeTarget]*model.PelicanTestResult{target: &success},
+		[]model.PelicanTestResult{sampled},
+		map[model.PelicanProbeTarget]*model.PelicanTestResult{target: &baseline},
 		now,
 	)[target]
 
 	require.Len(t, cells, cellCount)
 	for i, cell := range cells {
-		// 只有最后一格真采到了样，其余沿用这一次成功的结果：整条是绿的，不是红的。
 		assert.Equal(t, "healthy", cell.Verdict, "cell %d", i)
-		assert.Equal(t, i == cellCount-1, cell.Sampled, "cell %d", i)
+		assert.Equal(t, i == 5, cell.Sampled, "cell %d", i)
+		if i < 5 {
+			assert.Equal(t, 90, cell.Score, "cell %d carries pre-window baseline", i)
+		} else {
+			assert.Equal(t, 95, cell.Score, "cell %d carries sampled slot forward", i)
+		}
 	}
+
+	// 没有窗口前基线时，最后一格的新采样绝不能倒涂过去 23 小时；ObservedAt 优先用于分桶。
+	lateDegraded := model.PelicanTestResult{
+		Id:         3,
+		Group:      "default",
+		ModelName:  "gpt-4.1",
+		Status:     "success",
+		Verdict:    "degraded",
+		Score:      50,
+		CreatedAt:  now - 10,
+		ObservedAt: windowStart + 2*cellSeconds + 60,
+	}
+	freshCells := pelicanStripWindows(
+		[]model.PelicanProbeTarget{target},
+		interval,
+		[]model.PelicanTestResult{lateDegraded},
+		map[model.PelicanProbeTarget]*model.PelicanTestResult{target: &lateDegraded},
+		now,
+	)[target]
+	require.Len(t, freshCells, cellCount)
+	assert.Equal(t, "pending", freshCells[0].Verdict)
+	assert.Equal(t, "pending", freshCells[1].Verdict)
+	assert.Equal(t, "degraded", freshCells[2].Verdict)
+	assert.True(t, freshCells[2].Sampled)
+	assert.Equal(t, lateDegraded.ObservedAt, freshCells[2].TestedAt)
+	assert.Equal(t, "degraded", freshCells[cellCount-1].Verdict)
+	assert.False(t, freshCells[cellCount-1].Sampled)
 }
 
 func TestPelicanStripWindowsKeepsTransportFailuresOutOfTheStrip(t *testing.T) {
@@ -220,4 +265,100 @@ func TestPelicanMergeLaddersTreatsACheaperTierAsServing(t *testing.T) {
 	pelicanMergeLadders(down, cfg, slots)
 	assert.Equal(t, service.PelicanVerdictDegraded, down[0].Verdict)
 	assert.Equal(t, service.PelicanVerdictPoor, down[1].Verdict)
+}
+
+func TestChannelTestBuildResponsesMaxOutputTokens(t *testing.T) {
+	req := buildTestRequest("gpt-5-codex", string(constant.EndpointTypeOpenAIResponse), nil, true, channelTestOptions{
+		Prompt:    "draw pelican",
+		MaxTokens: pelicanProbeMaxTokens,
+	})
+	respReq, ok := req.(*dto.OpenAIResponsesRequest)
+	require.True(t, ok)
+	require.NotNil(t, respReq.MaxOutputTokens)
+	assert.Equal(t, uint(pelicanProbeMaxTokens), *respReq.MaxOutputTokens)
+
+	autoCodexReq := buildTestRequest("gpt-5-codex", "", nil, true, channelTestOptions{
+		Prompt:    "draw pelican",
+		MaxTokens: pelicanProbeMaxTokens,
+	})
+	autoRespReq, ok := autoCodexReq.(*dto.OpenAIResponsesRequest)
+	require.True(t, ok)
+	require.NotNil(t, autoRespReq.MaxOutputTokens)
+	assert.Equal(t, uint(pelicanProbeMaxTokens), *autoRespReq.MaxOutputTokens)
+}
+
+func TestPelicanOverviewFailedMetadataStatusAndOptionRedaction(t *testing.T) {
+	setupPelicanMagpieDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
+
+	priority := int64(10)
+	require.NoError(t, model.DB.Create(&model.Ability{
+		Group:     "vip",
+		Model:     "gpt-4.1",
+		ChannelId: 42,
+		Enabled:   true,
+		Priority:  &priority,
+	}).Error)
+	require.NoError(t, model.SavePelicanTestConfig(model.PelicanTestConfig{
+		Targets:         []model.PelicanProbeTarget{{Group: "vip", Model: "gpt-4.1"}},
+		IntervalMinutes: 30,
+		OwnerUserId:     1,
+		MagpieURL:       "http://127.0.0.1:7788",
+		MagpieToken:     "super-secret-magpie-token",
+	}))
+	failed := &model.PelicanTestResult{
+		ModelName: "gpt-4.1",
+		Group:     "vip",
+		ChannelId: 42,
+		Status:    "failed",
+		Verdict:   service.PelicanVerdictFailed,
+		Error:     "upstream 502 bad gateway",
+		CreatedAt: 1700000555,
+	}
+	require.NoError(t, model.SavePelicanTestResult(failed))
+
+	// GET /api/pelican/overview：尚无成功记录时，失败记录的渠道、时间、主键与错误要对管理员可见。
+	overviewRec := httptest.NewRecorder()
+	overviewCtx, _ := gin.CreateTestContext(overviewRec)
+	overviewCtx.Request = httptest.NewRequest(http.MethodGet, "/api/pelican/overview", nil)
+	overviewCtx.Set("role", common.RoleAdminUser)
+	GetPelicanOverview(overviewCtx)
+	require.Equal(t, http.StatusOK, overviewRec.Code)
+	var overviewResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Models []pelicanModelStatus `json:"models"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(overviewRec.Body.Bytes(), &overviewResp))
+	require.Len(t, overviewResp.Data.Models, 1)
+	item := overviewResp.Data.Models[0]
+	assert.Equal(t, service.PelicanVerdictPending, item.Verdict)
+	assert.Equal(t, "upstream 502 bad gateway", item.LastError)
+	assert.Equal(t, int64(1700000555), item.TestedAt)
+	assert.Equal(t, 42, item.ChannelId)
+	assert.Equal(t, failed.Id, item.ResultId)
+
+	// GET /api/option/：绝不能暴露明文 magpie_token。
+	optRec := httptest.NewRecorder()
+	optCtx, _ := gin.CreateTestContext(optRec)
+	optCtx.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	GetOptions(optCtx)
+	require.Equal(t, http.StatusOK, optRec.Code)
+	assert.NotContains(t, optRec.Body.String(), "super-secret-magpie-token")
+	assert.Contains(t, optRec.Body.String(), "PelicanTestConfig")
+
+	// GET /api/status：仅绑定 magpie（Targets 为空）时 model_iq_configured 也应为 true。
+	require.NoError(t, model.SavePelicanTestConfig(model.PelicanTestConfig{
+		IntervalMinutes: 30,
+		MagpieURL:       "http://127.0.0.1:7788",
+		MagpieToken:     "super-secret-magpie-token",
+		MagpieGroups:    []model.PelicanMagpieGroup{{Group: "codex", MagpieGroup: "never-stuck"}},
+	}))
+	statusRec := httptest.NewRecorder()
+	statusCtx, _ := gin.CreateTestContext(statusRec)
+	statusCtx.Request = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	GetStatus(statusCtx)
+	require.Equal(t, http.StatusOK, statusRec.Code)
+	assert.Contains(t, statusRec.Body.String(), `"model_iq_configured":true`)
 }

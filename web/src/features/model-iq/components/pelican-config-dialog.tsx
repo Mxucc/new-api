@@ -48,10 +48,11 @@ import {
 import { iqVerdictLabelKey } from '../lib/iq'
 import type {
   ModelIqVerdict,
-  PelicanMagpieCheck,
   PelicanConfig,
+  PelicanMagpieCheck,
   PelicanMagpieGroup,
   PelicanMagpieGroupOption,
+  PelicanMagpieMember,
   PelicanTarget,
 } from '../types'
 
@@ -125,6 +126,13 @@ function draftFromConfig(
   }
 }
 
+function memberClosedLabelKey(member: PelicanMagpieMember): string | null {
+  if (!member.disabled) {
+    return null
+  }
+  return member.disabledByUs ? 'closed (ours)' : 'closed (manual)'
+}
+
 /**
  * 管理员设置自动巡视：每个分组探测一个模型，以及多久跑一轮。
  * 分组与模型取自后端给出的当前可用列表，避免存进永远测不出结果的条目；
@@ -151,7 +159,7 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
   const patchDraft = (patch: Partial<PelicanConfigDraft>) =>
     setEditing({ ...draft, ...patch })
 
-  // 行 = 分组：可测的分组与配置里已有的分组都要出现，后者可能已经没有渠道了。
+  // 行 = 分组：可测的分组、配置里已有的分组与已绑定 magpie 的分组都要出现，否则无本机渠道的映射分组在保存时会被丢掉。
   const groups = useMemo(() => {
     const names = new Set<string>()
     for (const target of config?.available_targets ?? []) {
@@ -159,6 +167,11 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
     }
     for (const target of config?.targets ?? []) {
       names.add(target.group)
+    }
+    for (const mapping of config?.magpie_groups ?? []) {
+      if (mapping.group.trim() !== '') {
+        names.add(mapping.group.trim())
+      }
     }
     return [...names].sort((a, b) => a.localeCompare(b))
   }, [config])
@@ -217,11 +230,15 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
   const [magpieChecking, setMagpieChecking] = useState(false)
 
   const magpieRows = useMemo(() => groups, [groups])
+  const availableMagpieGroups = useMemo(
+    () =>
+      magpieCheck?.groups_available ?? config?.magpie_groups_available ?? [],
+    [config?.magpie_groups_available, magpieCheck?.groups_available]
+  )
 
-  // 下拉里的候选：magpie-ops 给出的分组，外加已经保存过、但这次没列出来的那个。
+  // 下拉里的候选：自检最新拿到的或服务端给出的分组，外加已经保存过、但这次没列出来的那个。
   const magpieOptions = useMemo(() => {
-    const options = config?.magpie_groups_available ?? []
-    const known = new Set(options.map((option) => option.id))
+    const known = new Set(availableMagpieGroups.map((option) => option.id))
     const saved: PelicanMagpieGroup[] = config?.magpie_groups ?? []
     const extras = saved
       .filter((mapping) => !known.has(mapping.magpie_group))
@@ -230,8 +247,8 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
         name: mapping.magpie_group,
         members: [],
       }))
-    return [...options, ...extras]
-  }, [config])
+    return [...availableMagpieGroups, ...extras]
+  }, [availableMagpieGroups, config?.magpie_groups])
 
   // 两边都在巡检就是重复探测、重复花钱：选中的 magpie 分组开了策略就提示一句。
   const magpiePolicyInterval = useMemo(() => {
@@ -240,13 +257,13 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
         .map((group) => draft.magpieGroups[group] ?? '')
         .filter((id) => id !== '')
     )
-    for (const option of config?.magpie_groups_available ?? []) {
+    for (const option of availableMagpieGroups) {
       if (selected.has(option.id) && option.policyEnabled) {
         return option.intervalMinutes ?? 0
       }
     }
     return null
-  }, [config, draft.magpieGroups, magpieRows])
+  }, [availableMagpieGroups, draft.magpieGroups, magpieRows])
 
   const magpieOptionById = useMemo(() => {
     const map = new Map<string, PelicanMagpieGroupOption>()
@@ -278,8 +295,14 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
     draft.magpieToken.trim() !== '' ||
     (config?.magpie_token_set === true && !draft.magpieTokenClear)
   const magpieMappedGroups = magpieRows.filter(
-    (group) => (draft.magpieGroups[group] ?? '') !== ''
+    (group) => (draft.magpieGroups[group] ?? '').trim() !== ''
   )
+  const hasMappedMagpieGroup = Object.values(draft.magpieGroups).some(
+    (magpieGroup) => magpieGroup.trim() !== ''
+  )
+  const promptFromMagpie =
+    hasMappedMagpieGroup ||
+    (editing === null && Boolean(config?.magpie_read_only))
   // 开了自动调整就必须填全：地址、token 与至少一个分组映射，缺一个都跑不起来。
   const magpieReady =
     magpieMappedGroups.length === 0 ||
@@ -295,8 +318,10 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
     mutationFn: updatePelicanConfig,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['model-iq'] })
+      void queryClient.invalidateQueries({ queryKey: ['status'] })
       toast.success(t('Sweep settings saved'))
       setEditing(null)
+      setMagpieCheck(null)
       props.onOpenChange(false)
     },
     onError: (error) =>
@@ -307,6 +332,7 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
   useEffect(() => {
     if (!props.open) {
       setEditing(null)
+      setMagpieCheck(null)
     }
   }, [props.open])
 
@@ -496,8 +522,8 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
 
         <div className='space-y-2'>
           <Label htmlFor='pelican-probe-prompt'>{t('Probe prompt')}</Label>
-          {/* 连上 magpie 之后题目在那边维护，这里改了也不会生效，别给出假的可编辑。 */}
-          {config?.magpie_token_set ? (
+          {/* 连上 magpie 且绑定了分组之后题目在那边维护，这里改了也不会生效。 */}
+          {promptFromMagpie ? (
             <p
               className='text-muted-foreground text-xs'
               data-testid='pelican-prompt-from-magpie'
@@ -511,7 +537,7 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
             id='pelican-probe-prompt'
             rows={3}
             value={draft.prompt}
-            disabled={Boolean(config?.magpie_token_set)}
+            disabled={promptFromMagpie}
             placeholder={config?.default_prompt}
             onChange={(event) => patchDraft({ prompt: event.target.value })}
           />
@@ -528,7 +554,7 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
             id='pelican-probe-contract'
             rows={2}
             value={draft.promptContract}
-            disabled={Boolean(config?.magpie_token_set)}
+            disabled={promptFromMagpie}
             placeholder={config?.default_contract}
             onChange={(event) =>
               patchDraft({ promptContract: event.target.value })
@@ -584,13 +610,23 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
               type='button'
               variant='outline'
               size='sm'
-              disabled={magpieChecking || !magpieUrlValid || !magpieTokenReady}
+              disabled={
+                magpieChecking ||
+                !magpieUrlValid ||
+                magpieUrlValue === '' ||
+                !magpieTokenReady
+              }
               onClick={async () => {
                 setMagpieChecking(true)
                 try {
-                  setMagpieCheck(await checkPelicanMagpieLink())
+                  setMagpieCheck(
+                    await checkPelicanMagpieLink({
+                      magpie_url: magpieUrlValue,
+                      magpie_token: draft.magpieToken.trim(),
+                    })
+                  )
                 } catch (error) {
-                  handleServerError(error, t)
+                  handleServerError(error)
                 } finally {
                   setMagpieChecking(false)
                 }
@@ -649,7 +685,7 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
               </Label>
             </div>
           ) : null}
-          {config?.magpie_groups_error ? (
+          {!magpieCheck?.groups_available && config?.magpie_groups_error ? (
             <p
               className='text-destructive text-xs'
               data-testid='pelican-magpie-groups-error'
@@ -731,35 +767,32 @@ export function PelicanConfigDialog(props: PelicanConfigDialogProps) {
                     {/* 选中的分组里有什么：渠道、判定，以及是不是本工具关掉的。 */}
                     {option && option.members.length > 0 ? (
                       <ul className='text-muted-foreground space-y-0.5 ps-[7.5rem] text-[10px]'>
-                        {option.members.slice(0, 4).map((member) => (
-                          <li key={member.ref} className='truncate'>
-                            {[
-                              member.ref,
-                              `${t(
-                                iqVerdictLabelKey(
-                                  (member.verdict ??
-                                    'pending') as ModelIqVerdict
-                                )
-                              )}${
-                                member.score === undefined
-                                  ? ''
-                                  : ` ${member.score}`
-                              }`,
-                              member.rate === undefined
-                                ? ''
-                                : `${t('Multiplier')} ${member.rate.toFixed(2)}×`,
-                              member.disabled
-                                ? t(
-                                    member.disabledByUs
-                                      ? 'closed (ours)'
-                                      : 'closed (manual)'
+                        {option.members.slice(0, 4).map((member) => {
+                          const closedKey = memberClosedLabelKey(member)
+                          return (
+                            <li key={member.ref} className='truncate'>
+                              {[
+                                member.ref,
+                                `${t(
+                                  iqVerdictLabelKey(
+                                    (member.verdict ??
+                                      'pending') as ModelIqVerdict
                                   )
-                                : '',
-                            ]
-                              .filter((part) => part !== '')
-                              .join(' · ')}
-                          </li>
-                        ))}
+                                )}${
+                                  member.score === undefined
+                                    ? ''
+                                    : ` ${member.score}`
+                                }`,
+                                member.rate === undefined
+                                  ? ''
+                                  : `${t('Multiplier')} ${member.rate.toFixed(2)}×`,
+                                closedKey ? t(closedKey) : '',
+                              ]
+                                .filter((part) => part !== '')
+                                .join(' · ')}
+                            </li>
+                          )
+                        })}
                       </ul>
                     ) : null}
                     {/* magpie-ops 那边这个分组 24 小时内的最高分：降智也算，

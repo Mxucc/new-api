@@ -143,9 +143,25 @@ describe('service status page', () => {
     const row = await screen.findByTestId(
       'service-status-model-default-gpt-4.1'
     )
-    expect(within(row).getByTestId('service-status-cell-0')).toBeVisible()
-    // 第二格没有流量，但按可用处理，所以也要渲染出来。
-    expect(within(row).getByTestId('service-status-cell-1')).toBeVisible()
+    const activeCell = within(row).getByTestId('service-status-cell-0')
+    // 第二格没有流量，但按可用处理，所以也要渲染出来，且不把空流量写成 0.00%。
+    const idleCell = within(row).getByTestId('service-status-cell-1')
+    expect(activeCell).toBeVisible()
+    expect(idleCell).toBeVisible()
+
+    expect(activeCell).toHaveAttribute(
+      'title',
+      expect.stringContaining('100.00% · 100 requests')
+    )
+    expect(activeCell.textContent).toContain('100.00% · 100 requests')
+
+    expect(idleCell).toHaveAttribute(
+      'title',
+      expect.stringContaining('0 requests')
+    )
+    expect(idleCell.getAttribute('title')).not.toContain('0.00%')
+    expect(idleCell.textContent).toContain('0 requests')
+    expect(idleCell.textContent).not.toContain('0.00%')
   })
 
   it('switches the window and asks for the new range', async () => {

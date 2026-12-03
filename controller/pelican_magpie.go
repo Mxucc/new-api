@@ -3,10 +3,10 @@ package controller
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -104,7 +104,7 @@ func fetchMagpieBest(ctx context.Context, cfg model.PelicanTestConfig, magpieGro
 	if err != nil {
 		return best, err
 	}
-	if err := json.Unmarshal(body, &best); err != nil {
+	if err := common.Unmarshal(body, &best); err != nil {
 		return best, fmt.Errorf("magpie best: %w", err)
 	}
 	return best, nil
@@ -130,7 +130,7 @@ func fetchMagpieResult(ctx context.Context, cfg model.PelicanTestConfig, id stri
 	if err != nil {
 		return result, err
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
+	if err := common.Unmarshal(body, &result); err != nil {
 		return result, fmt.Errorf("magpie result: %w", err)
 	}
 	return result, nil
@@ -147,7 +147,8 @@ type magpieGroup struct {
 	Members         []magpieGroupMember `json:"members"`
 	// ProbeRefs 是这一组里 magpie-ops 真正会测的成员：一个渠道只测一个
 	// 模型，所以成员数往往比它多。设置页用它说明「有几个是真的在测的」。
-	ProbeRefs []string `json:"probeRefs"`
+	ProbeRefs      []string `json:"probeRefs"`
+	ProbeRefsKnown bool     `json:"probeRefsKnown"`
 }
 
 // magpieAction 是 magpie-ops GET /api/actions 里的一条动作记录。
@@ -179,9 +180,12 @@ func pelicanMagpieReadOnly(cfg model.PelicanTestConfig) bool {
 }
 
 // magpieProbeTargets 是只读模式下的巡视目标：每个绑定分组的 magpie 分组里，
-// magpie-ops 真正在测的那些成员（probeRefs；老版本没有这个字段就退回全部成员）。
-// new-api 只按它去取结果，不再自己挑模型。
+// magpie-ops 真正在测的那些成员（probeRefs；老版本没有 probeRefsKnown 时才退回全部成员）。
+// 若该映射分组在 magpie 侧还没有可测目标（或显式关闭复用），而本机 targets 配了该分组，则回退到本机目标。
 func magpieProbeTargets(ctx context.Context, cfg model.PelicanTestConfig) ([]model.PelicanProbeTarget, error) {
+	if !cfg.MagpieLinked() {
+		return nil, nil
+	}
 	groups, err := cachedMagpieGroups(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -190,30 +194,57 @@ func magpieProbeTargets(ctx context.Context, cfg model.PelicanTestConfig) ([]mod
 	for _, group := range groups {
 		byId[group.Id] = group
 	}
+	localByGroup := make(map[string]model.PelicanProbeTarget, len(cfg.Targets))
+	for _, target := range cfg.Targets {
+		localByGroup[target.Group] = target
+	}
+	forceLocal := cfg.MagpieReuseMinutes != nil && *cfg.MagpieReuseMinutes == 0
 	var out []model.PelicanProbeTarget
 	seen := map[string]bool{}
+	addTarget := func(groupName, modelName string) bool {
+		if groupName == "" || modelName == "" {
+			return false
+		}
+		key := groupName + "\x00" + modelName
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		out = append(out, model.PelicanProbeTarget{Group: groupName, Model: modelName})
+		return true
+	}
 	for _, mapping := range cfg.MagpieGroups {
-		group, ok := byId[mapping.MagpieGroup]
-		if !ok {
-			continue
-		}
-		measured := group.ProbeRefs
-		if len(measured) == 0 {
-			for _, member := range group.Members {
-				measured = append(measured, member.Ref)
-			}
-		}
-		for _, ref := range measured {
-			_, modelName, ok := strings.Cut(ref, "/")
-			if !ok || modelName == "" {
+		if forceLocal {
+			if localTarget, hasLocal := localByGroup[mapping.Group]; hasLocal && isPelicanChatModel(localTarget.Model) {
+				addTarget(localTarget.Group, localTarget.Model)
 				continue
 			}
-			key := mapping.Group + "\x00" + modelName
-			if seen[key] {
-				continue
+		}
+		addedForGroup := 0
+		if group, ok := byId[mapping.MagpieGroup]; ok {
+			measured := group.ProbeRefs
+			if len(measured) == 0 && !group.ProbeRefsKnown {
+				for _, member := range group.Members {
+					if member.Excluded && !member.Probe {
+						continue
+					}
+					measured = append(measured, member.Ref)
+				}
 			}
-			seen[key] = true
-			out = append(out, model.PelicanProbeTarget{Group: mapping.Group, Model: modelName})
+			for _, ref := range measured {
+				_, modelName, hasModel := strings.Cut(ref, "/")
+				if !hasModel || modelName == "" {
+					continue
+				}
+				if addTarget(mapping.Group, modelName) {
+					addedForGroup++
+				}
+			}
+		}
+		if addedForGroup == 0 {
+			if localTarget, hasLocal := localByGroup[mapping.Group]; hasLocal && isPelicanChatModel(localTarget.Model) {
+				addTarget(localTarget.Group, localTarget.Model)
+			}
 		}
 	}
 	return out, nil
@@ -326,7 +357,7 @@ func listMagpieActions(ctx context.Context, cfg model.PelicanTestConfig, magpieG
 		Actions []magpieAction `json:"actions"`
 	}
 	if err := common.Unmarshal(payload, &reply); err != nil {
-		return nil, fmt.Errorf("magpie-ops %s/api/groups 的回复不是 JSON（%d 字节，开头 %q）：%w",
+		return nil, fmt.Errorf("magpie-ops %s/api/actions 的回复不是 JSON（%d 字节，开头 %q）：%w",
 			cfg.MagpieURL, len(payload), snippet(payload), err)
 	}
 	return reply.Actions, nil
@@ -370,12 +401,33 @@ func pelicanMagpieReconcile(ctx context.Context, cfg model.PelicanTestConfig, gr
 			continue
 		}
 		results := make([]model.PelicanMagpieActionResult, 0, len(actions))
+		firstRefusal := ""
 		for _, action := range actions {
+			if !action.OK {
+				if firstRefusal == "" && strings.TrimSpace(action.Reason) != "" {
+					firstRefusal = strings.TrimSpace(action.Reason)
+				}
+				continue
+			}
 			results = append(results, model.PelicanMagpieActionResult{
 				Ref:   action.Ref,
 				Kind:  action.Kind,
 				Score: action.Score,
 			})
+		}
+		if len(results) == 0 {
+			if attempt < pelicanMagpieReconcileAttempts-1 {
+				continue
+			}
+			summary := "checked, no action applied"
+			if firstRefusal != "" {
+				summary += ": " + firstRefusal
+			}
+			pelicanMagpieSaveState(group, func(state *model.PelicanMagpieState) {
+				state.Actions = nil
+				state.Result = summary
+			})
+			return
 		}
 		pelicanMagpieSaveState(group, func(state *model.PelicanMagpieState) {
 			state.Actions = results
@@ -415,11 +467,38 @@ func pelicanMagpieCooldownFree(cfg model.PelicanTestConfig, group string) bool {
 
 // CheckMagpieLink 让设置页当场验证一次联动：地址通不通、token 认不认、
 // 能不能列出分组、magpie-ops 是哪个版本、有没有 /api/best。
-// 只发 GET，不改 magpie 任何东西。
+// 支持 GET（读已保存配置）与 POST（用表单草稿地址/token 直接自检并返回候选分组）。
 func CheckMagpieLink(c *gin.Context) {
 	cfg := model.GetPelicanTestConfig()
+	if c.Request != nil && c.Request.Method == http.MethodPost && c.Request.Body != nil {
+		rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, 64<<10))
+		if err != nil {
+			common.ApiErrorMsg(c, "invalid request body")
+			return
+		}
+		if trimmedBody := bytes.TrimSpace(rawBody); len(trimmedBody) > 0 {
+			var draft struct {
+				MagpieURL   string `json:"magpie_url"`
+				MagpieToken string `json:"magpie_token"`
+			}
+			if err := common.Unmarshal(trimmedBody, &draft); err != nil {
+				common.ApiErrorMsg(c, "invalid request body")
+				return
+			}
+			if draftURL := strings.TrimRight(strings.TrimSpace(draft.MagpieURL), "/"); draftURL != "" {
+				cfg.MagpieURL = draftURL
+			}
+			if draftToken := strings.TrimSpace(draft.MagpieToken); draftToken != "" {
+				cfg.MagpieToken = draftToken
+			}
+		}
+	}
 	if strings.TrimSpace(cfg.MagpieURL) == "" {
 		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"linked": false, "error": "还没填 magpie-ops 地址"}})
+		return
+	}
+	if !model.PelicanMagpieURLValid(cfg.MagpieURL) {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"linked": false, "error": "magpie_url must start with http:// or https://"}})
 		return
 	}
 	if strings.TrimSpace(cfg.MagpieToken) == "" {
@@ -444,6 +523,7 @@ func CheckMagpieLink(c *gin.Context) {
 		out["groups_error"] = pelicanMagpieDetail(err)
 	} else {
 		out["groups"] = len(groups)
+		out["groups_available"] = groups
 	}
 	// 有 /api/best 才算 magpie-ops 够新：分组最佳结果靠它
 	if _, err := pelicanMagpieRequest(ctx, cfg, http.MethodGet, "/api/best", nil); err != nil {
@@ -631,12 +711,27 @@ type pelicanLadderSlot struct {
 	tier   float64
 }
 
+var (
+	magpieRateLaddersMu       sync.Mutex
+	magpieRateLaddersAt       time.Time
+	magpieRateLaddersSnapshot map[string]pelicanLadderSlot
+	magpieRateLaddersTTL      = 30 * time.Second
+)
+
 // magpieRateLadders 读 magpie 的倍率阶梯（GET /api/rategroups），返回「分组 id → 阶梯位置」。
 // 分组 id 形如 <model>-<tier>x，同一 model 的各档是一段可以用便宜档顶上的链。
 func magpieRateLadders(ctx context.Context, cfg model.PelicanTestConfig) map[string]pelicanLadderSlot {
 	if !cfg.MagpieLinked() {
 		return nil
 	}
+	magpieRateLaddersMu.Lock()
+	if !magpieRateLaddersAt.IsZero() && time.Since(magpieRateLaddersAt) < magpieRateLaddersTTL {
+		cached := maps.Clone(magpieRateLaddersSnapshot)
+		magpieRateLaddersMu.Unlock()
+		return cached
+	}
+	magpieRateLaddersMu.Unlock()
+
 	body, err := pelicanMagpieRequest(ctx, cfg, http.MethodGet, "/api/rategroups", nil)
 	if err != nil {
 		common.SysLog(common.LogText("pelican magpie: cannot list the rate ladder: %s", err.Error()))
@@ -651,7 +746,7 @@ func magpieRateLadders(ctx context.Context, cfg model.PelicanTestConfig) map[str
 			} `json:"rungs"`
 		} `json:"specs"`
 	}
-	if err := json.Unmarshal(body, &view); err != nil {
+	if err := common.Unmarshal(body, &view); err != nil {
 		common.SysLog(common.LogText("pelican magpie: the rate ladder is not JSON: %s", err.Error()))
 		return nil
 	}
@@ -664,7 +759,34 @@ func magpieRateLadders(ctx context.Context, cfg model.PelicanTestConfig) map[str
 			slots[rung.ID] = pelicanLadderSlot{family: spec.Model, tier: rung.Tier}
 		}
 	}
+	magpieRateLaddersMu.Lock()
+	magpieRateLaddersSnapshot, magpieRateLaddersAt = maps.Clone(slots), time.Now()
+	magpieRateLaddersMu.Unlock()
 	return slots
+}
+
+// resetPelicanMagpieCaches 清空全部联动内存缓存：修改联动设置后立刻生效，不必等 TTL 过期。
+func resetPelicanMagpieCaches() {
+	pelicanMagpieGroupsMu.Lock()
+	pelicanMagpieGroupsAt = time.Time{}
+	pelicanMagpieGroupsSnapshot = nil
+	pelicanMagpieGroupsMu.Unlock()
+
+	pelicanMagpieAskMu.Lock()
+	pelicanMagpieAsk = magpiePelican{}
+	pelicanMagpieAskAt = time.Time{}
+	pelicanMagpieAskMu.Unlock()
+
+	magpieRateLaddersMu.Lock()
+	magpieRateLaddersAt = time.Time{}
+	magpieRateLaddersSnapshot = nil
+	magpieRateLaddersMu.Unlock()
+
+	magpieBestCache.mu.Lock()
+	magpieBestCache.at = time.Time{}
+	magpieBestCache.best = map[string]magpieBestAnswer{}
+	magpieBestCache.err = ""
+	magpieBestCache.mu.Unlock()
 }
 
 // magpiePelican 是 magpie 那边正在用的测智题面与它的指纹。
@@ -702,7 +824,7 @@ func magpiePelicanQuestion(ctx context.Context, cfg model.PelicanTestConfig) (ma
 		Question string `json:"question"`
 		Hash     string `json:"hash"`
 	}
-	if err := json.Unmarshal(body, &reply); err != nil {
+	if err := common.Unmarshal(body, &reply); err != nil {
 		return magpiePelican{}, fmt.Errorf("magpie pelican: %w", err)
 	}
 	ask := magpiePelican{Question: strings.TrimSpace(reply.Question), Hash: strings.TrimSpace(reply.Hash)}
@@ -724,14 +846,27 @@ type pelicanMagpieReused struct {
 }
 
 // reuseMagpieResult 看 magpie-ops 最近有没有替我们测过这个（分组, 模型）：
-// 同一个 magpie 分组里，模型名相同的成员如果刚被测过，就把最差的那个答案拿过来用。
+// 同一个 magpie 分组里，模型名相同的活跃成员如果刚被测过，就把最差的那个答案拿过来用。
 //
-// 为什么取最差：magpie 的分组是多渠道轮询，用户实际可能落到任何一个成员上；
+// 为什么取最差：magpie 的分组是多渠道轮询，用户实际可能落到任何一个在线成员上；
 // 与 magpie-ops 自己的处置口径一致（它也是按最差的成员决定要不要动手）。
 //
 // 返回 ok=false 表示这次该自己测：没联动、没映射、窗口是 0、那边没有新鲜的答案。
 func reuseMagpieResult(ctx context.Context, cfg model.PelicanTestConfig, group, modelName string, channelId int) (pelicanMagpieReused, bool) {
 	return reuseMagpieResultWithin(ctx, cfg, group, modelName, channelId, cfg.MagpieReuseWindow())
+}
+
+func magpieMemberPriority(member magpieGroupMember) int {
+	switch {
+	case !member.Disabled && member.Verdict != service.PelicanVerdictFailed:
+		return 4
+	case !member.Disabled:
+		return 3
+	case member.Verdict != service.PelicanVerdictFailed:
+		return 2
+	default:
+		return 1
+	}
 }
 
 // reuseMagpieResultWithin 与 reuseMagpieResult 一样，只是窗口由调用方给：
@@ -761,7 +896,14 @@ func reuseMagpieResultWithin(ctx context.Context, cfg model.PelicanTestConfig, g
 			continue
 		}
 		for _, member := range candidate.Members {
-			if !strings.EqualFold(strings.TrimSpace(member.Model), modelName) {
+			if member.Excluded && !member.Probe {
+				continue
+			}
+			memberModel := strings.TrimSpace(member.Model)
+			if memberModel == "" {
+				_, memberModel, _ = strings.Cut(member.Ref, "/")
+			}
+			if !strings.EqualFold(memberModel, modelName) {
 				continue
 			}
 			// 从没测过的成员（pending）不算答案
@@ -775,7 +917,12 @@ func reuseMagpieResultWithin(ctx context.Context, cfg model.PelicanTestConfig, g
 			if time.Since(probedAt) > time.Duration(window)*time.Minute {
 				continue
 			}
-			if chosenGroup == "" || member.Score < chosen.Score {
+			if chosenGroup == "" {
+				chosen, chosenAt, chosenGroup = member, probedAt, candidate.Id
+				continue
+			}
+			rank, chosenRank := magpieMemberPriority(member), magpieMemberPriority(chosen)
+			if rank > chosenRank || (rank == chosenRank && member.Score < chosen.Score) {
 				chosen, chosenAt, chosenGroup = member, probedAt, candidate.Id
 			}
 		}
@@ -783,11 +930,15 @@ func reuseMagpieResultWithin(ctx context.Context, cfg model.PelicanTestConfig, g
 	if chosenGroup == "" {
 		return pelicanMagpieReused{}, false
 	}
+	status := "success"
+	if chosen.Verdict == service.PelicanVerdictFailed {
+		status = "failed"
+	}
 	record := &model.PelicanTestResult{
 		ModelName:  modelName,
 		Group:      group,
 		ChannelId:  channelId,
-		Status:     "success",
+		Status:     status,
 		Verdict:    chosen.Verdict,
 		Score:      chosen.Score,
 		LatencyMs:  chosen.TtftMs,

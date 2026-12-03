@@ -145,6 +145,15 @@ export function ModelIqHoverCard(props: ModelIqHoverCardProps) {
         </p>
       ) : null}
 
+      {status.last_error ? (
+        <p
+          className='text-destructive text-xs break-words'
+          data-testid={`model-iq-error-${status.group}-${status.model_name}`}
+        >
+          {status.last_error}
+        </p>
+      ) : null}
+
       <RecentScoreSparkline
         group={status.group}
         modelName={status.model_name}

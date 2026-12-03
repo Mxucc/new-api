@@ -64,13 +64,25 @@ describe('service status presentation', () => {
       key: '{{count}} min per cell',
       count: 30,
     })
+    expect(serviceStatusIntervalKey(3600)).toEqual({
+      key: '{{count}} h per cell',
+      count: 1,
+    })
     expect(serviceStatusIntervalKey(5400)).toEqual({
       key: '{{count}} h per cell',
       count: 1.5,
     })
+    expect(serviceStatusIntervalKey(7200)).toEqual({
+      key: '{{count}} h per cell',
+      count: 2,
+    })
     expect(serviceStatusIntervalKey(12600)).toEqual({
       key: '{{count}} h per cell',
       count: 3.5,
+    })
+    expect(serviceStatusIntervalKey(14400)).toEqual({
+      key: '{{count}} h per cell',
+      count: 4,
     })
   })
 

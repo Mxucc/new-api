@@ -280,6 +280,7 @@ func main() {
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
 	}
+	perfmetrics.FlushAll()
 	common.SysLog(common.LogText("server exited"))
 }
 

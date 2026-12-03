@@ -334,7 +334,7 @@ func GetPelicanProbeTargets() ([]PelicanProbeTarget, error) {
 	return targets, nil
 }
 
-// SavePelicanTestResult 写入一条记录，并裁剪该模型的元数据与动画源码。
+// SavePelicanTestResult 写入一条记录，并按（分组, 模型）裁剪元数据与动画源码。
 func SavePelicanTestResult(result *PelicanTestResult) error {
 	if result == nil || result.ModelName == "" {
 		return nil
@@ -342,23 +342,59 @@ func SavePelicanTestResult(result *PelicanTestResult) error {
 	if result.CreatedAt == 0 {
 		result.CreatedAt = time.Now().Unix()
 	}
+	if result.Source == PelicanSourceMagpie {
+		var prev PelicanTestResult
+		err := DB.Model(&PelicanTestResult{}).
+			Where("model_name = ?", result.ModelName).
+			Where(commonGroupCol+" = ?", result.Group).
+			Order("id DESC").
+			Limit(1).
+			Find(&prev).Error
+		if err != nil {
+			return err
+		}
+		sameMagpieResult := result.MagpieResultId != "" && prev.MagpieResultId == result.MagpieResultId
+		sameObservedAt := result.ObservedAt > 0 && prev.ObservedAt == result.ObservedAt
+		if prev.Id > 0 &&
+			prev.Source == PelicanSourceMagpie &&
+			prev.PromptHash == result.PromptHash &&
+			(sameMagpieResult || sameObservedAt) {
+			result.Id = prev.Id
+			result.CreatedAt = prev.CreatedAt
+			return nil
+		}
+	}
 	if err := DB.Create(result).Error; err != nil {
 		return err
 	}
 	// 派生表别名让 MySQL 允许在 DELETE 的子查询里引用被删除的表。
 	if err := DB.Exec(
-		"DELETE FROM pelican_test_results WHERE model_name = ? AND id NOT IN ("+
-			"SELECT id FROM (SELECT id FROM pelican_test_results WHERE model_name = ? ORDER BY id DESC LIMIT ?) AS keep_rows)",
-		result.ModelName, result.ModelName, pelicanRetentionPerModel,
+		"DELETE FROM pelican_test_results WHERE model_name = ? AND "+commonGroupCol+" = ? AND id NOT IN ("+
+			"SELECT id FROM (SELECT id FROM pelican_test_results WHERE model_name = ? AND "+commonGroupCol+" = ? ORDER BY id DESC LIMIT ?) AS keep_rows)",
+		result.ModelName, result.Group, result.ModelName, result.Group, pelicanRetentionPerModel,
 	).Error; err != nil {
 		return err
 	}
 	// 只有最近的记录需要动画源码用于预览，更早的只留分数与耗时。
 	return DB.Exec(
-		"UPDATE pelican_test_results SET output = '' WHERE model_name = ? AND output <> '' AND id NOT IN ("+
-			"SELECT id FROM (SELECT id FROM pelican_test_results WHERE model_name = ? ORDER BY id DESC LIMIT ?) AS keep_rows)",
-		result.ModelName, result.ModelName, pelicanPreviewRetention,
+		"UPDATE pelican_test_results SET output = '' WHERE model_name = ? AND "+commonGroupCol+" = ? AND output <> '' AND id NOT IN ("+
+			"SELECT id FROM (SELECT id FROM pelican_test_results WHERE model_name = ? AND "+commonGroupCol+" = ? ORDER BY id DESC LIMIT ?) AS keep_rows)",
+		result.ModelName, result.Group, result.ModelName, result.Group, pelicanPreviewRetention,
 	).Error
+}
+
+// GetLatestPelicanTimestamp 返回最近一条测智记录的写入时间（Unix 秒）；无记录时返回 0。
+func GetLatestPelicanTimestamp() (int64, error) {
+	var latest PelicanTestResult
+	err := DB.Model(&PelicanTestResult{}).
+		Select("created_at").
+		Order("created_at DESC").
+		Limit(1).
+		Find(&latest).Error
+	if err != nil {
+		return 0, err
+	}
+	return latest.CreatedAt, nil
 }
 
 // GetLatestPelicanResults 返回每个（分组, 模型）组合最近一次记录，组合作为键。
@@ -388,11 +424,34 @@ func GetLatestPelicanResults() (map[PelicanProbeTarget]*PelicanTestResult, error
 func GetPelicanSuccessfulResults(since int64) ([]PelicanTestResult, error) {
 	var results []PelicanTestResult
 	err := DB.Model(&PelicanTestResult{}).
-		Select("id, model_name, "+commonGroupCol+", channel_id, status, verdict, score, latency_ms, created_at, prompt_hash").
-		Where("created_at >= ? AND status = ?", since, "success").
+		Select("id, model_name, "+commonGroupCol+", channel_id, status, verdict, score, latency_ms, created_at, observed_at, source, prompt_hash").
+		Where("(CASE WHEN observed_at > 0 THEN observed_at ELSE created_at END) >= ? AND status = ?", since, "success").
 		Order("id DESC").
 		Find(&results).Error
 	return results, err
+}
+
+// GetPelicanBaselineBefore 返回每个（分组, 模型）组合在 before 及之前最近一次成功的结果，
+// 用作 24 小时时间条起点的沿用基线（有效时间优先取 observed_at，否则取 created_at）。
+func GetPelicanBaselineBefore(before int64) (map[PelicanProbeTarget]*PelicanTestResult, error) {
+	latestIds := DB.Model(&PelicanTestResult{}).
+		Select("MAX(id)").
+		Where("status = ? AND (CASE WHEN observed_at > 0 THEN observed_at ELSE created_at END) <= ?", "success", before).
+		Group("model_name").
+		Group(commonGroupCol)
+	var results []PelicanTestResult
+	err := DB.Model(&PelicanTestResult{}).
+		Where("id IN (?)", latestIds).
+		Find(&results).Error
+	if err != nil {
+		return nil, err
+	}
+	baseline := make(map[PelicanProbeTarget]*PelicanTestResult, len(results))
+	for i := range results {
+		key := PelicanProbeTarget{Group: results[i].Group, Model: results[i].ModelName}
+		baseline[key] = &results[i]
+	}
+	return baseline, nil
 }
 
 // GetLatestPelicanSuccesses 返回每个（分组, 模型）组合最近一次成功的结果。

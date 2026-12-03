@@ -222,12 +222,15 @@ func pelicanStatusOf(target model.PelicanProbeTarget, available bool, result *mo
 }
 
 // pelicanStatusBeats 决定同一个分组里谁代表这一行：先看有没有测出结论，
-// 再比智商分。两边都没测过时留第一个，页面照样能显示「未测试」。
+// 再比智商分。两边都没测出分时优先留跑过记录的，否则留第一个。
 func pelicanStatusBeats(candidate, current pelicanModelStatus) bool {
 	candidateTested := candidate.Verdict != service.PelicanVerdictPending
 	currentTested := current.Verdict != service.PelicanVerdictPending
 	if candidateTested != currentTested {
 		return candidateTested
+	}
+	if !candidateTested {
+		return candidate.TestedAt > current.TestedAt
 	}
 	return candidate.Score > current.Score
 }
@@ -317,7 +320,17 @@ func pelicanStripAllHealthy(cells []pelicanStripCell) bool {
 	return sampled
 }
 
-func pelicanStripWindows(targets []model.PelicanProbeTarget, intervalMinutes int, successes []model.PelicanTestResult, latestSuccess map[model.PelicanProbeTarget]*model.PelicanTestResult, now int64) map[model.PelicanProbeTarget][]pelicanStripCell {
+func pelicanEffectiveAt(record *model.PelicanTestResult) int64 {
+	if record == nil {
+		return 0
+	}
+	if record.ObservedAt > 0 {
+		return record.ObservedAt
+	}
+	return record.CreatedAt
+}
+
+func pelicanStripWindows(targets []model.PelicanProbeTarget, intervalMinutes int, successes []model.PelicanTestResult, baseline map[model.PelicanProbeTarget]*model.PelicanTestResult, now int64) map[model.PelicanProbeTarget][]pelicanStripCell {
 	cellCount := model.PelicanStripCellsFor(intervalMinutes)
 	windowSeconds := int64(model.PelicanStripHours * 3600)
 	cellSeconds := windowSeconds / int64(cellCount)
@@ -325,16 +338,23 @@ func pelicanStripWindows(targets []model.PelicanProbeTarget, intervalMinutes int
 	slots := make(map[model.PelicanProbeTarget][]*model.PelicanTestResult, len(targets))
 	for i := range successes {
 		record := &successes[i]
-		index := int((record.CreatedAt - windowStart) / cellSeconds)
+		effectiveAt := pelicanEffectiveAt(record)
+		if effectiveAt < windowStart || effectiveAt > now {
+			continue
+		}
+		index := int((effectiveAt - windowStart) / cellSeconds)
+		if index == cellCount && effectiveAt == now {
+			index = cellCount - 1
+		}
 		if index < 0 || index >= cellCount {
 			continue
 		}
 		target := model.PelicanProbeTarget{Group: record.Group, Model: record.ModelName}
-		// 查询按 id 倒序：先落到某个时段的记录就是该时段最新的一条。
+		// 查询按 id 倒序：同一时段内优先保留有效时间更新（相同时取 id 更新）的记录。
 		if slots[target] == nil {
 			slots[target] = make([]*model.PelicanTestResult, cellCount)
 		}
-		if slots[target][index] == nil {
+		if slots[target][index] == nil || effectiveAt > pelicanEffectiveAt(slots[target][index]) {
 			slots[target][index] = record
 		}
 	}
@@ -342,8 +362,11 @@ func pelicanStripWindows(targets []model.PelicanProbeTarget, intervalMinutes int
 	for _, target := range targets {
 		observed := slots[target]
 		cells := make([]pelicanStripCell, cellCount)
-		// 从左往右走一遍，记住「截至这一格最近一次成功」，用来补没采样的格子。
-		carry := latestSuccess[target]
+		// 只用窗口起点及之前的历史基线起头，绝不拿窗口末尾的成绩倒涂过去的空白时段。
+		var carry *model.PelicanTestResult
+		if seed := baseline[target]; seed != nil && pelicanEffectiveAt(seed) <= windowStart {
+			carry = seed
+		}
 		for i := range cells {
 			cells[i] = pelicanStripCell{
 				Start:   windowStart + int64(i)*cellSeconds,
@@ -354,7 +377,7 @@ func pelicanStripWindows(targets []model.PelicanProbeTarget, intervalMinutes int
 				carry = observed[i]
 				cells[i].Verdict = observed[i].Verdict
 				cells[i].Score = observed[i].Score
-				cells[i].TestedAt = observed[i].CreatedAt
+				cells[i].TestedAt = pelicanEffectiveAt(observed[i])
 				cells[i].Sampled = true
 				continue
 			}
@@ -363,7 +386,7 @@ func pelicanStripWindows(targets []model.PelicanProbeTarget, intervalMinutes int
 			}
 			cells[i].Verdict = carry.Verdict
 			cells[i].Score = carry.Score
-			cells[i].TestedAt = carry.CreatedAt
+			cells[i].TestedAt = pelicanEffectiveAt(carry)
 		}
 		strips[target] = cells
 	}
@@ -385,8 +408,9 @@ func GetPelicanOverview(c *gin.Context) {
 		return
 	}
 	now := time.Now().Unix()
+	windowStart := now - int64(model.PelicanStripHours*3600)
 	// 时间条只认成功的结果：上游 502 之类算「这次没采到样」，不算降智。
-	successes, err := model.GetPelicanSuccessfulResults(now - int64(model.PelicanStripHours*3600))
+	successes, err := model.GetPelicanSuccessfulResults(windowStart)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -396,11 +420,21 @@ func GetPelicanOverview(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	baseline, err := model.GetPelicanBaselineBefore(windowStart)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	question, questionHash := pelicanQuestion(cfg)
 	successes = pelicanKeepSameQuestion(successes, questionHash)
 	for target, record := range latestSuccess {
 		if record.PromptHash != questionHash {
 			delete(latestSuccess, target)
+		}
+	}
+	for target, record := range baseline {
+		if record.PromptHash != questionHash {
+			delete(baseline, target)
 		}
 	}
 	// 两边同时显示：映射到 magpie 的分组看它的结论，没映射的分组看本机的探测。
@@ -420,7 +454,7 @@ func GetPelicanOverview(c *gin.Context) {
 	for _, target := range pelicanAvailableTargets(probes) {
 		serveable[target] = struct{}{}
 	}
-	strips := pelicanStripWindows(targets, cfg.IntervalMinutes, successes, latestSuccess, now)
+	strips := pelicanStripWindows(targets, cfg.IntervalMinutes, successes, baseline, now)
 	// 联动状态只在动作发生时写，读一次就够所有格子用。
 	magpieStates := model.GetPelicanMagpieStates()
 	// 只上报要显示的探测项：只读联动时是 magpie 正在测的成员，否则是管理员配置的分组。
@@ -432,9 +466,14 @@ func GetPelicanOverview(c *gin.Context) {
 			served = true
 		}
 		status := pelicanStatusOf(target, served, latestSuccess[target])
-		// 最近一次如果只是传输失败（502 之类），不改变判定，只把错误留给排查用。
+		// 最近一次如果只是传输失败（502 之类），不改变判定，只把错误与渠道信息留给排查用。
 		if newest := latest[target]; newest != nil && newest.Status == "failed" {
 			status.LastError = newest.Error
+			if latestSuccess[target] == nil {
+				status.TestedAt = newest.CreatedAt
+				status.ChannelId = newest.ChannelId
+				status.ResultId = newest.Id
+			}
 		}
 		status.Testing = pelicanProbeActive(target)
 		status.Strip = strips[target]
@@ -569,6 +608,8 @@ func runPelicanProbe(ctx context.Context, channel *model.Channel, modelName stri
 		MaxTokens:          pelicanProbeMaxTokens,
 		LogTokenName:       pelicanProbeLogTokenName,
 		StreamCaptureBytes: pelicanProbeStreamCaptureBytes,
+		Group:              group,
+		AllowUnpricedModel: true,
 	})
 	latencyMs := time.Since(startedAt).Milliseconds()
 
@@ -710,18 +751,31 @@ func triggerPelicanTest(ctx context.Context, target model.PelicanProbeTarget, te
 	}
 	cfg := model.GetPelicanTestConfig()
 	question, questionHash := pelicanQuestion(cfg)
-	// 映射给了 magpie 的分组：拿它 24 小时内的答案写进结果表，一次探测都不发。
-	// 这一步要排在找渠道之前——那边测的模型在本机未必有对应渠道。
+	// 映射给了 magpie 的分组：优先拿它窗口内的答案写进结果表，一次探测都不发；
+	// 除非显式设了复用窗口 0（永远自测），或者那边还没有近期结果且本机显式配了该分组目标。
 	if _, mapped := pelicanMagpieGroupFor(cfg, group); mapped {
-		reused, ok := reuseMagpieResultWithin(ctx, cfg, group, modelName, 0, pelicanMagpieReadOnlyWindowMinutes)
-		if !ok {
-			return nil, errors.New("magpie-ops 还没有 " + group + "/" + modelName + " 的近期结果（已绑定 magpie 分组，new-api 不再自己探测）")
+		explicitLocalTarget := slices.Contains(cfg.Targets, model.PelicanProbeTarget{Group: group, Model: modelName})
+		forceLocalProbe := cfg.MagpieReuseMinutes != nil && *cfg.MagpieReuseMinutes == 0
+		if !forceLocalProbe {
+			reuseWindow := pelicanMagpieReadOnlyWindowMinutes
+			if cfg.MagpieReuseMinutes != nil {
+				reuseWindow = cfg.MagpieReuseWindow()
+			}
+			reused, ok := reuseMagpieResultWithin(ctx, cfg, group, modelName, 0, reuseWindow)
+			if ok {
+				reused.Record.PromptHash = questionHash
+				if err := model.SavePelicanTestResult(reused.Record); err != nil {
+					return nil, err
+				}
+				common.SysLog(common.LogText(
+					"pelican probe for %s/%s reused a magpie-ops result (%s, score %d, %s ago)",
+					group, modelName, reused.Member.Ref, reused.Member.Score, time.Since(reused.Probed).Round(time.Second)))
+				return reused.Record, nil
+			}
+			if !explicitLocalTarget {
+				return nil, errors.New("magpie-ops 还没有 " + group + "/" + modelName + " 的近期结果（已绑定 magpie 分组，new-api 不再自己探测）")
+			}
 		}
-		reused.Record.PromptHash = questionHash
-		if err := model.SavePelicanTestResult(reused.Record); err != nil {
-			return nil, err
-		}
-		return reused.Record, nil
 	}
 	channel, err := model.GetChannel(group, modelName, 0, nil)
 	if err != nil {
@@ -729,18 +783,6 @@ func triggerPelicanTest(ctx context.Context, target model.PelicanProbeTarget, te
 	}
 	if channel == nil {
 		return nil, errors.New("no enabled channel serves this group/model: " + group + "/" + modelName)
-	}
-	// 联动开着时先问一句「这个分组里的这个模型，magpie-ops 刚测过吗」：
-	// 测智是整段回答，重复测就是重复花钱，而它给出的就是同一件事的答案。
-	if reused, ok := reuseMagpieResult(ctx, cfg, group, modelName, channel.Id); ok {
-		reused.Record.PromptHash = questionHash
-		if err := model.SavePelicanTestResult(reused.Record); err != nil {
-			return nil, err
-		}
-		common.SysLog(common.LogText(
-			"pelican probe for %s/%s reused a magpie-ops result (%s, score %d, %s ago)",
-			group, modelName, reused.Member.Ref, reused.Member.Score, time.Since(reused.Probed).Round(time.Second)))
-		return reused.Record, nil
 	}
 	// 记录本身要往上带：一次巡视结束时用它汇总哪些分组降智了。
 	return runPelicanProbe(ctx, channel, modelName, testUserID, group, question, questionHash)
@@ -1145,6 +1187,10 @@ func UpdatePelicanConfig(c *gin.Context) {
 	}
 	// 回显读回落库后的值：次数与冷却在保存时会被归一化，页面要看到真正生效的数字。
 	saved := model.GetPelicanTestConfig()
+	resetPelicanMagpieCaches()
+	if saved.MagpieLinked() {
+		go refreshMagpieBest(context.Background(), saved)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
@@ -1210,12 +1256,21 @@ func pelicanProbeUserId(cfg model.PelicanTestConfig) int {
 	return pelicanInitialAdminUserId
 }
 
+// seedPelicanLastSweepAt 用结果表里最新一条记录的时间给定时巡视打底，
+// 避免容器重启后刚测完没几分钟又立刻重跑一轮付费巡视。
+func seedPelicanLastSweepAt() {
+	if latestAt, err := model.GetLatestPelicanTimestamp(); err == nil && latestAt > 0 {
+		pelicanLastSweepAt.CompareAndSwap(0, latestAt)
+	}
+}
+
 // StartPelicanScheduler 按后台配置的间隔自动巡视。只在主节点上跑：
 // 从节点跟着主节点的数据库同步结果即可，不需要各跑一遍。
 func StartPelicanScheduler() {
 	if !common.IsMasterNode {
 		return
 	}
+	seedPelicanLastSweepAt()
 	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
@@ -1241,18 +1296,37 @@ func pelicanRecoveryTargets(targets []model.PelicanProbeTarget, latestSuccess ma
 	return pending
 }
 
-// runPelicanRecoverySweep 把「上一次测试不可用」的目标每分钟补测一次，直到测回可用：
-// 掉智或失败的组合不必等到下一个巡视间隔。每个组合各自有登记锁，不会和常规巡视重复测。
+// runPelicanRecoverySweep 把「上一次测试不可用」的本机目标每分钟补测一次，直到测回可用：
+// 掉智或失败的组合不必等到下一个巡视间隔。关闭自动巡视或绑定了 magpie 分组的目标不补测。
 func runPelicanRecoverySweep() {
+	if model.GetPelicanTestConfig().IntervalMinutes <= 0 {
+		return
+	}
 	cfg, targets, err := pelicanSweepPlan()
-	if err != nil || len(targets) == 0 {
+	if err != nil || len(targets) == 0 || cfg.IntervalMinutes <= 0 {
+		return
+	}
+	localTargets := make([]model.PelicanProbeTarget, 0, len(targets))
+	for _, target := range targets {
+		if _, mapped := pelicanMagpieGroupFor(cfg, target.Group); mapped {
+			continue
+		}
+		localTargets = append(localTargets, target)
+	}
+	if len(localTargets) == 0 {
 		return
 	}
 	latestSuccess, err := model.GetLatestPelicanSuccesses()
 	if err != nil {
 		return
 	}
-	pending := pelicanRecoveryTargets(targets, latestSuccess)
+	_, questionHash := pelicanQuestion(cfg)
+	for target, record := range latestSuccess {
+		if record.PromptHash != questionHash {
+			delete(latestSuccess, target)
+		}
+	}
+	pending := pelicanRecoveryTargets(localTargets, latestSuccess)
 	if len(pending) == 0 {
 		return
 	}
@@ -1261,23 +1335,32 @@ func runPelicanRecoverySweep() {
 }
 
 // runPelicanScheduledSweep 到点就跑一轮；上一轮没跑完时直接跳过，避免叠加。
-// 没配置探测项时什么都不做：不配置就不探测。
+// 没配置探测项且未联动 magpie 时什么都不做：不配置就不探测。
 func runPelicanScheduledSweep() {
+	initialCfg := model.GetPelicanTestConfig()
+	if initialCfg.IntervalMinutes <= 0 {
+		return
+	}
+	if len(initialCfg.Targets) == 0 && !initialCfg.MagpieLinked() {
+		return
+	}
+	if time.Since(time.Unix(pelicanLastSweepAt.Load(), 0)) < time.Duration(initialCfg.IntervalMinutes)*time.Minute {
+		return
+	}
 	cfg, targets, err := pelicanSweepPlan()
 	if err != nil {
 		common.SysLog(common.LogText("pelican sweep skipped: %s", err.Error()))
 		return
 	}
-	if cfg.IntervalMinutes <= 0 || len(cfg.Targets) == 0 {
-		return
-	}
-	if time.Since(time.Unix(pelicanLastSweepAt.Load(), 0)) < time.Duration(cfg.IntervalMinutes)*time.Minute {
+	if cfg.IntervalMinutes <= 0 {
 		return
 	}
 	// 先记下这一轮的时间：配置的模型都下线时，跳过原因每个间隔只记一次，不刷屏。
 	pelicanLastSweepAt.Store(time.Now().Unix())
 	if len(targets) == 0 {
-		common.SysLog(common.LogText("pelican sweep skipped: none of the configured targets has an enabled channel"))
+		if len(cfg.Targets) > 0 {
+			common.SysLog(common.LogText("pelican sweep skipped: none of the configured targets has an enabled channel"))
+		}
 		return
 	}
 	if !pelicanSweepBegin() {

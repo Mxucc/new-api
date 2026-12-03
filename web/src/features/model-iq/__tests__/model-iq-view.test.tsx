@@ -33,6 +33,7 @@ const api = vi.hoisted(() => ({
   getPelicanHistory: vi.fn(),
   getPelicanConfig: vi.fn(),
   updatePelicanConfig: vi.fn(),
+  checkPelicanMagpieLink: vi.fn(),
   runPelicanTest: vi.fn(),
   runAllPelicanTests: vi.fn(),
 }))
@@ -204,6 +205,16 @@ beforeEach(() => {
     magpie_dry_run: false,
     magpie_groups_available: [],
     magpie_groups_error: '',
+  })
+  api.checkPelicanMagpieLink.mockResolvedValue({
+    linked: true,
+    ok: true,
+    version: '1.4.0',
+    groups: 1,
+    best: true,
+    groups_available: [
+      { id: 'never-stuck', name: '永不卡住', routing: 'order', members: [] },
+    ],
   })
   api.runPelicanTest.mockResolvedValue({ started: true })
   api.runAllPelicanTests.mockResolvedValue({ started: true, targets: 3 })
@@ -639,6 +650,104 @@ describe('model IQ actions', () => {
       expect(screen.queryByText('No probe targets configured')).toBeNull()
     })
   })
+
+  it('preserves magpie-mapped groups without local channels, tests draft link, and unlocks prompt when unmapped', async () => {
+    api.getPelicanConfig.mockResolvedValue({
+      targets: [],
+      interval_minutes: 30,
+      owner_user_id: 2,
+      owner_username: 'admin',
+      prompt: '',
+      prompt_contract: '',
+      description: '',
+      default_prompt: 'Draw a pelican.',
+      default_contract: 'Output HTML only.',
+      default_description: 'Every model gets the same request.',
+      available_targets: [{ group: 'default', model: 'gpt-4.1' }],
+      missing_targets: [],
+      magpie_url: '',
+      magpie_token_set: true,
+      magpie_groups: [],
+      magpie_cooldown_minutes: 30,
+      magpie_dry_run: false,
+      magpie_read_only: false,
+      magpie_groups_available: [],
+      magpie_groups_error: '',
+    })
+    const invalidateSpy = vi.spyOn(client, 'invalidateQueries')
+    const user = userEvent.setup()
+    renderPage(ROLE.ADMIN)
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Sweep settings' })
+    )
+    // 保存过 token 但没有绑定任何 magpie 分组时，题面仍然允许在本机修改。
+    expect(await screen.findByLabelText('Probe prompt')).not.toBeDisabled()
+    expect(screen.getByLabelText('Delivery instruction')).not.toBeDisabled()
+
+    await user.type(
+      screen.getByLabelText('magpie-ops URL'),
+      'http://127.0.0.1:7788'
+    )
+    await user.type(screen.getByLabelText('API token'), 'draft-secret')
+    await user.click(
+      screen.getByRole('button', { name: 'Test the magpie-ops link' })
+    )
+
+    await waitFor(() => {
+      expect(api.checkPelicanMagpieLink).toHaveBeenCalledWith({
+        magpie_url: 'http://127.0.0.1:7788',
+        magpie_token: 'draft-secret',
+      })
+    })
+    expect(await screen.findByTestId('pelican-magpie-check')).toHaveTextContent(
+      '1.4.0 · 1 groups'
+    )
+
+    // 关闭弹窗后返回无本机渠道的已绑定分组：必须渲染出来且保存时不丢失，并同时刷新 status。
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    api.getPelicanConfig.mockResolvedValue({
+      targets: [],
+      interval_minutes: 30,
+      owner_user_id: 2,
+      owner_username: 'admin',
+      prompt: '',
+      prompt_contract: '',
+      description: '',
+      default_prompt: 'Draw a pelican.',
+      default_contract: 'Output HTML only.',
+      default_description: 'Every model gets the same request.',
+      available_targets: [],
+      missing_targets: [],
+      magpie_url: 'http://127.0.0.1:7788',
+      magpie_token_set: true,
+      magpie_groups: [{ group: 'codex-only', magpie_group: 'never-stuck' }],
+      magpie_cooldown_minutes: 30,
+      magpie_dry_run: false,
+      magpie_read_only: true,
+      magpie_groups_available: [
+        { id: 'never-stuck', name: '永不卡住', routing: 'order', members: [] },
+      ],
+      magpie_groups_error: '',
+    })
+    await user.click(screen.getByRole('button', { name: 'Sweep settings' }))
+    expect(
+      await screen.findByTestId('pelican-magpie-group-codex-only')
+    ).toBeInTheDocument()
+    expect(screen.getByLabelText('Probe prompt')).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(api.updatePelicanConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          magpie_groups: [{ group: 'codex-only', magpie_group: 'never-stuck' }],
+        }),
+        expect.anything()
+      )
+    })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['model-iq'] })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['status'] })
+  })
 })
 
 describe('model IQ hover card', () => {
@@ -705,11 +814,44 @@ describe('model IQ hover card', () => {
   })
 
   it('names the channel behind the result so an upstream error can be traced', async () => {
+    api.getModelIqOverview.mockResolvedValue(
+      overview([
+        modelStatus({
+          verdict: 'pending',
+          score: 0,
+          channel_id: 7,
+          last_error: 'upstream 502 bad gateway',
+        }),
+      ])
+    )
+    api.getPelicanHistory.mockResolvedValue({
+      group: 'default',
+      model_name: 'gpt-4.1',
+      history: [
+        historyPoint({
+          id: 21,
+          group: 'default',
+          status: 'failed',
+          verdict: 'failed',
+          score: 0,
+          error: 'the answer carried no HTML, finish_reason=length',
+        }),
+      ],
+    })
     const user = userEvent.setup()
-    renderPage(ROLE.USER)
+    renderPage(ROLE.ADMIN)
 
-    await user.hover(await screen.findByTestId('model-iq-cell-default-gpt-4.1'))
+    const cell = await screen.findByTestId('model-iq-cell-default-gpt-4.1')
+    await user.hover(cell)
     expect(await screen.findByText('Channel 7')).toBeVisible()
+    expect(
+      await screen.findByTestId('model-iq-error-default-gpt-4.1')
+    ).toHaveTextContent('upstream 502 bad gateway')
+
+    await user.click(cell)
+    expect(
+      await screen.findByTestId('pelican-history-error-21')
+    ).toHaveTextContent('the answer carried no HTML, finish_reason=length')
   })
 })
 

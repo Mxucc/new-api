@@ -44,7 +44,8 @@ func GetStatus(c *gin.Context) {
 	cs := console_setting.GetConsoleSetting()
 	passkeySetting := system_setting.PasskeySettingsSnapshot()
 	// 有没有配置过测智探测项要在拿锁之前算：读那份设置本身也要读同一把锁。
-	modelIqConfigured := len(model.GetPelicanTestConfig().Targets) > 0
+	pelicanCfg := model.GetPelicanTestConfig()
+	modelIqConfigured := len(pelicanCfg.Targets) > 0 || pelicanCfg.MagpieLinked()
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
 

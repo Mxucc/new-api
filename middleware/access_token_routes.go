@@ -57,6 +57,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/pelican/test-all":          accessTokenScopeRule("model:write"),
 	"PUT /api/pelican/config":             accessTokenScopeRule("model:write"),
 	"GET /api/pelican/magpie/check":       accessTokenAnyRule,
+	"POST /api/pelican/magpie/check":      accessTokenScopeRule("model:write"),
 	"DELETE /api/pelican/results/:id":     accessTokenScopeRule("model:write"),
 	"DELETE /api/pelican/history":         accessTokenScopeRule("model:write"),
 	"POST /api/oauth/state":               accessTokenSessionRule,

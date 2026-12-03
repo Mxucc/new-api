@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,8 +72,10 @@ func setupPelicanMagpieDB(t *testing.T) {
 	// 默认关掉对账轮询：它是对账用例自己的主题，别让后台 goroutine 在收尾之后写库。
 	previousAttempts, previousInterval := pelicanMagpieReconcileAttempts, pelicanMagpieReconcileInterval
 	pelicanMagpieReconcileAttempts, pelicanMagpieReconcileInterval = 0, time.Millisecond
+	resetPelicanMagpieCaches()
 	t.Cleanup(func() {
 		pelicanMagpieReconcileAttempts, pelicanMagpieReconcileInterval = previousAttempts, previousInterval
+		resetPelicanMagpieCaches()
 	})
 }
 
@@ -570,4 +574,256 @@ func TestSaveConfigBindsMagpieGroupsWithoutAModel(t *testing.T) {
 	if !pelicanMagpieReadOnly(saved) {
 		t.Fatal("填了地址 + 有映射，就该是只读模式")
 	}
+}
+
+func TestMagpieProbeTargetsGuardKnownRefsAndLocalFallback(t *testing.T) {
+	setupPelicanMagpieDB(t)
+
+	// 未联动时绝不发起空 URL 的 /api/groups 请求。
+	targets, err := magpieProbeTargets(context.Background(), model.PelicanTestConfig{})
+	require.NoError(t, err)
+	assert.Empty(t, targets)
+
+	server, _ := newMagpieOpsServer(t, http.StatusOK, `{"groups":[
+		{"id":"known-empty","name":"KnownEmpty","probeRefsKnown":true,"probeRefs":[],"members":[
+			{"ref":"dli/gpt-6-astra","model":"gpt-6-astra","verdict":"healthy","score":100}
+		]},
+		{"id":"legacy-empty","name":"LegacyEmpty","probeRefsKnown":false,"probeRefs":[],"members":[
+			{"ref":"dli/gpt-legacy","model":"gpt-legacy","verdict":"healthy","score":90},
+			{"ref":"dli/gpt-excluded","model":"gpt-excluded","excluded":true,"probe":false}
+		]}
+	]}`)
+
+	cfg := model.PelicanTestConfig{
+		Targets: []model.PelicanProbeTarget{
+			{Group: "g-known", Model: "gpt-4.1"},
+		},
+		MagpieURL:   server.URL,
+		MagpieToken: "secret",
+		MagpieGroups: []model.PelicanMagpieGroup{
+			{Group: "g-known", MagpieGroup: "known-empty"},
+			{Group: "g-legacy", MagpieGroup: "legacy-empty"},
+		},
+	}
+	got, err := magpieProbeTargets(context.Background(), cfg)
+	require.NoError(t, err)
+	assert.Equal(t, []model.PelicanProbeTarget{
+		{Group: "g-known", Model: "gpt-4.1"},
+		{Group: "g-legacy", Model: "gpt-legacy"},
+	}, got)
+}
+
+func TestReuseMagpieResultSkipsDisabledExcludedAndMarksFailedStatus(t *testing.T) {
+	setupPelicanMagpieDB(t)
+	nowStr := time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
+	payload, err := common.Marshal(map[string]any{
+		"groups": []map[string]any{{
+			"id":   "never-stuck",
+			"name": "永不卡住",
+			"members": []map[string]any{
+				{"ref": "excluded/gpt-6-astra", "model": "gpt-6-astra", "verdict": "poor", "score": 10, "excluded": true, "probe": false, "lastProbedAt": nowStr},
+				{"ref": "closed/gpt-6-astra", "model": "gpt-6-astra", "verdict": "poor", "score": 20, "disabled": true, "lastProbedAt": nowStr},
+				{"ref": "active/gpt-6-astra", "model": "gpt-6-astra", "verdict": "healthy", "score": 95, "disabled": false, "lastProbedAt": nowStr},
+				{"ref": "onlyfail/gpt-broken", "model": "gpt-broken", "verdict": "failed", "score": 0, "disabled": false, "lastProbedAt": nowStr},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	server, _ := newMagpieOpsServer(t, http.StatusOK, string(payload))
+
+	reused, ok := reuseMagpieResult(context.Background(), linkedConfig(server.URL, nil), "vip", "gpt-6-astra", 1)
+	require.True(t, ok)
+	assert.Equal(t, "active/gpt-6-astra", reused.Member.Ref)
+	assert.Equal(t, "success", reused.Record.Status)
+	assert.Equal(t, 95, reused.Record.Score)
+
+	failedReuse, ok := reuseMagpieResult(context.Background(), linkedConfig(server.URL, nil), "vip", "gpt-broken", 1)
+	require.True(t, ok)
+	assert.Equal(t, "failed", failedReuse.Record.Status)
+	assert.Equal(t, service.PelicanVerdictFailed, failedReuse.Record.Verdict)
+}
+
+func TestPelicanMagpieReconcileIgnoresRefusedActionsAndCheckLinkDraft(t *testing.T) {
+	setupPelicanMagpieDB(t)
+	pelicanMagpieReconcileAttempts = 1
+	pelicanMagpieReconcileInterval = time.Millisecond
+	server, calls := newMagpieOpsRoutes(t, map[string]string{
+		"/api/adjust":     `{"started":true,"group":"never-stuck","since":"2026-11-17T12:57:22+08:00"}`,
+		"/api/actions":    `{"actions":[{"ref":"dli/gpt-6-astra","group":"never-stuck","kind":"disable","ok":false,"reason":"last active member"}]}`,
+		"/api/health":     `{"ok":true,"version":"1.4.0"}`,
+		"/api/groups":     `{"groups":[{"id":"never-stuck","name":"永不卡住","members":[]}]}`,
+		"/api/best":       `{"group":"never-stuck","hours":24,"considered":1}`,
+		"/api/rategroups": `{"specs":[{"model":"gpt-x","rungs":[{"id":"gpt-x-0.1x","tier":0.1}]}]}`,
+	})
+	saveMagpieConfig(t, server.URL, []model.PelicanMagpieGroup{{Group: "default", MagpieGroup: "never-stuck"}})
+
+	pelicanMagpieAdjust(context.Background(), model.GetPelicanTestConfig(),
+		probeResult("default", "success", service.PelicanVerdictPoor, 30), "never-stuck")
+	require.Eventually(t, func() bool {
+		return model.GetPelicanMagpieStates()["default"].Result != ""
+	}, 2*time.Second, 5*time.Millisecond)
+	state := model.GetPelicanMagpieStates()["default"]
+	assert.Empty(t, state.Actions)
+	assert.Contains(t, state.Result, "last active member")
+
+	// 倍率阶梯 30 秒缓存：连续调用两次只发一次 /api/rategroups。
+	cfg := model.GetPelicanTestConfig()
+	_ = magpieRateLadders(context.Background(), cfg)
+	_ = magpieRateLadders(context.Background(), cfg)
+	ladderCalls := 0
+	for _, call := range calls() {
+		if call.Path == "/api/rategroups" {
+			ladderCalls++
+		}
+	}
+	assert.Equal(t, 1, ladderCalls)
+
+	// POST /api/pelican/magpie/check：用未保存的草稿地址/token 自检并返回候选分组列表。
+	require.NoError(t, model.SavePelicanTestConfig(model.PelicanTestConfig{}))
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/pelican/magpie/check",
+		strings.NewReader(`{"magpie_url":"`+server.URL+`","magpie_token":"draft-token"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	CheckMagpieLink(ctx)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var checkResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Linked          bool          `json:"linked"`
+			OK              bool          `json:"ok"`
+			Groups          int           `json:"groups"`
+			GroupsAvailable []magpieGroup `json:"groups_available"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &checkResp))
+	assert.True(t, checkResp.Data.Linked)
+	assert.True(t, checkResp.Data.OK)
+	assert.Equal(t, 1, checkResp.Data.Groups)
+	require.Len(t, checkResp.Data.GroupsAvailable, 1)
+	assert.Equal(t, "never-stuck", checkResp.Data.GroupsAvailable[0].Id)
+}
+
+func TestPelicanSchedulerSeedsTimestampAndRunsMagpieOnlyScheduledSweep(t *testing.T) {
+	setupPelicanMagpieDB(t)
+	nowStr := time.Now().Add(-time.Minute).Format(time.RFC3339Nano)
+	groupsPayload, err := common.Marshal(map[string]any{
+		"groups": []map[string]any{{
+			"id":        "never-stuck",
+			"name":      "永不卡住",
+			"probeRefs": []string{"dli/gpt-6-astra"},
+			"members": []map[string]any{
+				{"ref": "dli/gpt-6-astra", "model": "gpt-6-astra", "verdict": "degraded", "score": 60, "lastProbedAt": nowStr, "lastResultId": "r-9"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	server, _ := newMagpieOpsRoutes(t, map[string]string{
+		"/api/groups":  string(groupsPayload),
+		"/api/pelican": `{"question":"Draw a pelican","hash":"qhash1"}`,
+		"/api/best":    `{"group":"never-stuck","hours":24,"considered":1}`,
+	})
+
+	// Targets 为空但已绑定 magpie：定时巡视正常按间隔拉取一次，恢复巡视不会每分钟重复灌库。
+	require.NoError(t, model.SavePelicanTestConfig(model.PelicanTestConfig{
+		IntervalMinutes: 30,
+		MagpieURL:       server.URL,
+		MagpieToken:     "secret-token",
+		MagpieGroups:    []model.PelicanMagpieGroup{{Group: "codex", MagpieGroup: "never-stuck"}},
+	}))
+	pelicanLastSweepAt.Store(0)
+	t.Cleanup(func() { pelicanLastSweepAt.Store(0) })
+
+	runPelicanScheduledSweep()
+	var count int64
+	require.NoError(t, model.DB.Model(&model.PelicanTestResult{}).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+
+	// 恢复巡视跳过 magpie 映射分组，且模拟重启后 seedPelicanLastSweepAt 阻止立刻再跑一轮。
+	runPelicanRecoverySweep()
+	pelicanLastSweepAt.Store(0)
+	seedPelicanLastSweepAt()
+	assert.NotZero(t, pelicanLastSweepAt.Load())
+	runPelicanScheduledSweep()
+	require.NoError(t, model.DB.Model(&model.PelicanTestResult{}).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+func TestTriggerPelicanTestFallsBackToLocalProbeWithTargetGroupAndUnpricedModel(t *testing.T) {
+	setupPelicanMagpieDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Channel{}, &model.Ability{}, &model.Log{}))
+	prevLogConsume := common.LogConsumeEnabled
+	prevStreamingTimeout := constant.StreamingTimeout
+	common.LogConsumeEnabled = true
+	constant.StreamingTimeout = 60
+	t.Cleanup(func() {
+		common.LogConsumeEnabled = prevLogConsume
+		constant.StreamingTimeout = prevStreamingTimeout
+	})
+
+	// 上游模拟一条返回完整鹈鹕 SVG 的流式通道，模型名是未配置价格的自定名字。
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"<svg><g id='pelican'></g><g id='bicycle'></g><animate attributeName='x'/></svg>\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+
+	admin := &model.User{
+		Username: "pelicanadmin",
+		Password: "password123",
+		Role:     common.RoleRootUser,
+		Status:   common.UserStatusEnabled,
+		Group:    "default",
+		Quota:    100000,
+	}
+	require.NoError(t, model.DB.Create(admin).Error)
+	baseURL := upstream.URL
+	channel := &model.Channel{
+		Type:    constant.ChannelTypeOpenAI,
+		Name:    "local-vip-ch",
+		Status:  common.ChannelStatusEnabled,
+		Key:     "sk-test",
+		BaseURL: &baseURL,
+		Models:  "unpriced-pelican-v1",
+		Group:   "vip",
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+	priority := int64(10)
+	require.NoError(t, model.DB.Create(&model.Ability{
+		Group:     "vip",
+		Model:     "unpriced-pelican-v1",
+		ChannelId: channel.Id,
+		Enabled:   true,
+		Priority:  &priority,
+	}).Error)
+
+	// magpie 里还没有任何结果：显式在 Targets 配过的（vip, unpriced-pelican-v1）回退走本机探针，
+	// 而未在 Targets 配过的纯 magpie 模型仍报只读缺少结果。
+	magpieSrv, _ := newMagpieOpsRoutes(t, map[string]string{
+		"/api/groups":  `{"groups":[{"id":"never-stuck","name":"永不卡住","probeRefsKnown":true,"probeRefs":[],"members":[]}]}`,
+		"/api/pelican": `{"question":"Draw pelican","hash":"h1"}`,
+	})
+	require.NoError(t, model.SavePelicanTestConfig(model.PelicanTestConfig{
+		Targets:         []model.PelicanProbeTarget{{Group: "vip", Model: "unpriced-pelican-v1"}},
+		IntervalMinutes: 30,
+		OwnerUserId:     admin.Id,
+		MagpieURL:       magpieSrv.URL,
+		MagpieToken:     "secret",
+		MagpieGroups:    []model.PelicanMagpieGroup{{Group: "vip", MagpieGroup: "never-stuck"}},
+	}))
+
+	_, err := triggerPelicanTest(context.Background(), model.PelicanProbeTarget{Group: "vip", Model: "magpie-only-model"}, admin.Id)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "magpie-ops 还没有")
+
+	record, err := triggerPelicanTest(context.Background(), model.PelicanProbeTarget{Group: "vip", Model: "unpriced-pelican-v1"}, admin.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "success", record.Status)
+	assert.Equal(t, service.PelicanVerdictHealthy, record.Verdict)
+	assert.Empty(t, record.Source)
+
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("token_name = ?", pelicanProbeLogTokenName).Find(&logs).Error)
+	require.Len(t, logs, 1)
+	assert.Equal(t, "vip", logs[0].Group)
 }

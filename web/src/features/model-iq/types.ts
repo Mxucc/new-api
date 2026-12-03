@@ -63,8 +63,11 @@ export type PelicanMagpieMember = {
   ref: string
   provider?: string
   providerName?: string
+  model?: string
   verdict?: string
   score?: number
+  rate?: number
+  ttftMs?: number
   disabled?: boolean
   /** 本工具关的（会自己恢复）还是管理员手工关的。 */
   disabledByUs?: boolean
@@ -232,12 +235,12 @@ export type PelicanConfig = {
   magpie_groups_error: string
 }
 
-/** 保存巡视设置后的回执：记账管理员由服务端按会话填写。 */
+/** 保存巡视设置时的请求与回执：记账管理员由服务端按会话填写。 */
 export type PelicanConfigUpdate = {
   targets: PelicanTarget[]
   interval_minutes: number
-  owner_user_id: number
-  owner_username: string
+  owner_user_id?: number
+  owner_username?: string
   prompt: string
   prompt_contract: string
   description: string
@@ -250,6 +253,26 @@ export type PelicanConfigUpdate = {
   magpie_dry_run: boolean
   /** 复用窗口；null 表示跟随默认，0 表示关掉。 */
   magpie_reuse_minutes?: number | null
+}
+
+/** 联动自检入参：传入弹窗草稿地址/token，留空时服务端回退用已保存值。 */
+export type PelicanMagpieCheckPayload = {
+  magpie_url?: string
+  magpie_token?: string
+}
+
+/** 联动自检：地址通不通、token 认不认、有没有 /api/best，以及候选分组清单。 */
+export type PelicanMagpieCheck = {
+  linked: boolean
+  url?: string
+  ok?: boolean
+  version?: string
+  groups?: number
+  groups_available?: PelicanMagpieGroupOption[]
+  best?: boolean
+  error?: string
+  groups_error?: string
+  best_error?: string
 }
 
 /**

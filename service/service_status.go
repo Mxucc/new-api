@@ -107,8 +107,8 @@ func (c serviceStatusCounters) cell(start int64) ServiceStatusCell {
 
 // emptyServiceStatusCells 先铺满格子，没有流量的格子按可用处理，
 // 这样状态条的时间轴始终连续，也不会把「没人用」画成故障。
-func emptyServiceStatusCells(windowStart, cellSeconds int64) []ServiceStatusCell {
-	cells := make([]ServiceStatusCell, serviceStatusCellCount)
+func emptyServiceStatusCells(windowStart, cellSeconds int64, cellCount int) []ServiceStatusCell {
+	cells := make([]ServiceStatusCell, cellCount)
 	for i := range cells {
 		cells[i] = ServiceStatusCell{
 			Start:  windowStart + int64(i)*cellSeconds,
@@ -118,22 +118,51 @@ func emptyServiceStatusCells(windowStart, cellSeconds int64) []ServiceStatusCell
 	return cells
 }
 
-// BuildServiceStatus 把被动采样聚合成状态页数据。
-// 时间桶按固定格子宽度落位；窗口内没有流量的格子按可用处理。
-func BuildServiceStatus(samples []ServiceStatusSample, hours int, now time.Time) ServiceStatusView {
+// ServiceStatusWindow 计算状态页的起止时间与格子粒度。
+// 当 bucketSeconds > 0 时，保证每格时长不少于 bucketSeconds 且为其整数倍，
+// 并将窗口起点对齐到时间桶边界，使最近一格覆盖当前正在累积的活跃时间桶。
+func ServiceStatusWindow(hours int, bucketSeconds int64, now time.Time) (windowStart, windowEnd, cellSeconds int64, cellCount int) {
 	if hours <= 0 {
 		hours = 24
 	}
 	windowSeconds := int64(hours) * 3600
-	windowEnd := now.Unix()
-	windowStart := windowEnd - windowSeconds
-	cellSeconds := windowSeconds / serviceStatusCellCount
-	if cellSeconds <= 0 {
-		cellSeconds = 1
+	windowEnd = now.Unix()
+	if bucketSeconds <= 0 {
+		cellCount = serviceStatusCellCount
+		cellSeconds = max(int64(1), windowSeconds/int64(cellCount))
+		windowStart = windowEnd - windowSeconds
+		return windowStart, windowEnd, cellSeconds, cellCount
 	}
 
-	cells := emptyServiceStatusCells(windowStart, cellSeconds)
-	totals := make([]serviceStatusCounters, serviceStatusCellCount)
+	totalBuckets := max(int64(1), (windowSeconds+bucketSeconds-1)/bucketSeconds)
+	bucketsPerCell := max(int64(1), (totalBuckets+serviceStatusCellCount-1)/serviceStatusCellCount)
+	cellSeconds = bucketsPerCell * bucketSeconds
+	cellCount = max(1, int((windowSeconds+cellSeconds-1)/cellSeconds))
+
+	bucketIndex := windowEnd / cellSeconds
+	if windowEnd < 0 && windowEnd%cellSeconds != 0 {
+		bucketIndex--
+	}
+	currentBucketEnd := (bucketIndex + 1) * cellSeconds
+	windowStart = currentBucketEnd - int64(cellCount)*cellSeconds
+	return windowStart, windowEnd, cellSeconds, cellCount
+}
+
+// BuildServiceStatus 把被动采样聚合成状态页数据。
+// 时间桶按固定格子宽度落位；窗口内没有流量的格子按可用处理。
+func BuildServiceStatus(samples []ServiceStatusSample, hours int, now time.Time) ServiceStatusView {
+	return BuildServiceStatusForBucket(samples, hours, 0, now)
+}
+
+// BuildServiceStatusForBucket 按底层采样时间桶粒度对齐格子并聚合状态页数据。
+func BuildServiceStatusForBucket(samples []ServiceStatusSample, hours int, bucketSeconds int64, now time.Time) ServiceStatusView {
+	if hours <= 0 {
+		hours = 24
+	}
+	windowStart, windowEnd, cellSeconds, cellCount := ServiceStatusWindow(hours, bucketSeconds, now)
+
+	cells := emptyServiceStatusCells(windowStart, cellSeconds, cellCount)
+	totals := make([]serviceStatusCounters, cellCount)
 	modelTotals := map[serviceStatusKey]*serviceStatusCounters{}
 	modelCells := map[serviceStatusKey][]serviceStatusCounters{}
 	var overall serviceStatusCounters
@@ -147,8 +176,11 @@ func BuildServiceStatus(samples []ServiceStatusSample, hours int, now time.Time)
 			continue
 		}
 		index := int((sample.BucketTs - windowStart) / cellSeconds)
-		if index < 0 || index >= serviceStatusCellCount {
-			index = serviceStatusCellCount - 1
+		if index < 0 {
+			continue
+		}
+		if index >= cellCount {
+			index = cellCount - 1
 		}
 		counters := serviceStatusCounters{
 			requests:  sample.Requests,
@@ -166,7 +198,7 @@ func BuildServiceStatus(samples []ServiceStatusSample, hours int, now time.Time)
 		if !ok {
 			total = &serviceStatusCounters{}
 			modelTotals[key] = total
-			modelCells[key] = make([]serviceStatusCounters, serviceStatusCellCount)
+			modelCells[key] = make([]serviceStatusCounters, cellCount)
 		}
 		total.add(counters)
 		modelCells[key][index].add(counters)
@@ -180,9 +212,9 @@ func BuildServiceStatus(samples []ServiceStatusSample, hours int, now time.Time)
 	models := make([]ServiceStatusModel, 0, len(modelTotals))
 	for key, total := range modelTotals {
 		rate := successRatePercent(total.successes, total.requests)
-		cells := emptyServiceStatusCells(windowStart, cellSeconds)
+		rowCells := emptyServiceStatusCells(windowStart, cellSeconds, cellCount)
 		for i, counters := range modelCells[key] {
-			cells[i] = counters.cell(windowStart + int64(i)*cellSeconds)
+			rowCells[i] = counters.cell(windowStart + int64(i)*cellSeconds)
 		}
 		models = append(models, ServiceStatusModel{
 			Group:        key.group,
@@ -191,7 +223,7 @@ func BuildServiceStatus(samples []ServiceStatusSample, hours int, now time.Time)
 			SuccessRate:  rate,
 			AvgLatencyMs: averageLatency(total),
 			Status:       ServiceStatusOfSuccessRate(rate, total.requests),
-			Cells:        cells,
+			Cells:        rowCells,
 		})
 	}
 	// 流量最大的（分组, 模型）排前面：状态页先回答「主力分组现在怎么样」。

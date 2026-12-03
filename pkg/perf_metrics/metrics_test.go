@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -274,8 +277,11 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			assert.Contains(t, string(encoded), "request_count")
 			assert.NotContains(t, string(encoded), "success_count")
 
-			flushCompletedBuckets()
-			flushCompletedBuckets()
+			FlushAll()
+			FlushAll()
+			bucketsAfterFlush, err := QuerySummaryBuckets(hour, now.Unix(), groups)
+			require.NoError(t, err)
+			require.Len(t, bucketsAfterFlush, 2)
 			after, err := Query(QueryParams{Model: "test-model", Hours: 24, AllowedGroups: groups})
 			require.NoError(t, err)
 			assert.Equal(t, before.Summary, after.Summary)
@@ -353,7 +359,7 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				denied, err := QuerySummaryAll(24, []string{}, "history-model", "history-hidden")
 				require.NoError(t, err)
 				assert.Empty(t, denied.RecentSuccessSeries)
-				flushCompletedBuckets()
+				FlushAll()
 				persisted, err := QuerySummaryAll(24, groups, "history-model", "history-hot")
 				require.NoError(t, err)
 				assert.Equal(t, points, persisted.RecentSuccessSeries["history-model"])
@@ -385,4 +391,170 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			})
 		})
 	}
+}
+
+func setupIsolatedPerfMetricsDB(t *testing.T) {
+	t.Helper()
+	t.Setenv("SQL_DSN", "")
+	oldDB, oldPath, oldMaster, oldRedis := model.DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled
+	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SQLitePath, common.IsMasterNode, common.RedisEnabled = filepath.Join(t.TempDir(), "perf.db"), false, false
+	hotBuckets.Clear()
+	t.Cleanup(func() {
+		model.DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled = oldDB, oldPath, oldMaster, oldRedis
+		common.SetDatabaseTypes(oldType, oldLogType)
+		hotBuckets.Clear()
+	})
+	require.NoError(t, model.InitDB())
+	sqlDB, err := model.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, model.DB.Migrator().DropTable(&model.PerfMetric{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.PerfMetric{}))
+}
+
+func TestQuerySummaryBucketsMergesLiveAndPersisted(t *testing.T) {
+	setupIsolatedPerfMetricsDB(t)
+
+	now := time.Now().Unix()
+	activeBucket := bucketStart(now)
+	prevBucket := activeBucket - 3600
+	olderOutWindow := prevBucket - 3600
+
+	for _, row := range []model.PerfMetric{
+		{ModelName: "gpt-4.1", Group: "default", BucketTs: prevBucket, RequestCount: 10, SuccessCount: 9, TotalLatencyMs: 8000},
+		{ModelName: "gpt-4.1", Group: "default", BucketTs: activeBucket, RequestCount: 5, SuccessCount: 5, TotalLatencyMs: 2500},
+		{ModelName: "gpt-4.1", Group: "vip", BucketTs: prevBucket, RequestCount: 4, SuccessCount: 1, TotalLatencyMs: 6000},
+		{ModelName: "claude", Group: "custom-team", BucketTs: activeBucket, RequestCount: 3, SuccessCount: 3, TotalLatencyMs: 1800},
+		{ModelName: "gpt-4.1", Group: "default", BucketTs: olderOutWindow, RequestCount: 99, SuccessCount: 0},
+	} {
+		require.NoError(t, model.UpsertPerfMetric(&row))
+	}
+
+	hotDefault := &atomicBucket{}
+	hotDefault.add(Sample{Model: "gpt-4.1", Group: "default", LatencyMs: 500, Success: false})
+	hotBuckets.Store(bucketKey{model: "gpt-4.1", group: "default", bucketTs: activeBucket}, hotDefault)
+
+	hotCustom := &atomicBucket{}
+	hotCustom.add(Sample{Model: "claude", Group: "custom-team", LatencyMs: 200, Success: true})
+	hotBuckets.Store(bucketKey{model: "claude", group: "custom-team", bucketTs: activeBucket}, hotCustom)
+
+	hotAuto := &atomicBucket{}
+	hotAuto.add(Sample{Model: "gpt-4.1", Group: "auto", LatencyMs: 700, Success: false})
+	hotBuckets.Store(bucketKey{model: "gpt-4.1", group: "auto", bucketTs: activeBucket}, hotAuto)
+
+	allGroups, err := QuerySummaryBuckets(prevBucket, now, nil)
+	require.NoError(t, err)
+	require.Len(t, allGroups, 5)
+	assert.Equal(t, []model.PerfMetric{
+		{ModelName: "gpt-4.1", Group: "default", BucketTs: prevBucket, RequestCount: 10, SuccessCount: 9, TotalLatencyMs: 8000},
+		{ModelName: "gpt-4.1", Group: "vip", BucketTs: prevBucket, RequestCount: 4, SuccessCount: 1, TotalLatencyMs: 6000},
+		{ModelName: "gpt-4.1", Group: "auto", BucketTs: activeBucket, RequestCount: 1, SuccessCount: 0, TotalLatencyMs: 700},
+		{ModelName: "claude", Group: "custom-team", BucketTs: activeBucket, RequestCount: 4, SuccessCount: 4, TotalLatencyMs: 2000},
+		{ModelName: "gpt-4.1", Group: "default", BucketTs: activeBucket, RequestCount: 6, SuccessCount: 5, TotalLatencyMs: 3000},
+	}, allGroups)
+
+	scoped, err := QuerySummaryBuckets(prevBucket, now, []string{"default", "auto"})
+	require.NoError(t, err)
+	assert.Equal(t, []model.PerfMetric{
+		{ModelName: "gpt-4.1", Group: "default", BucketTs: prevBucket, RequestCount: 10, SuccessCount: 9, TotalLatencyMs: 8000},
+		{ModelName: "gpt-4.1", Group: "auto", BucketTs: activeBucket, RequestCount: 1, SuccessCount: 0, TotalLatencyMs: 700},
+		{ModelName: "gpt-4.1", Group: "default", BucketTs: activeBucket, RequestCount: 6, SuccessCount: 5, TotalLatencyMs: 3000},
+	}, scoped)
+
+	emptyGroups, err := QuerySummaryBuckets(prevBucket, now, []string{})
+	require.NoError(t, err)
+	assert.Empty(t, emptyGroups)
+}
+
+func TestFlushAllPersistsActiveBucketWithoutDoubleCounting(t *testing.T) {
+	setupIsolatedPerfMetricsDB(t)
+
+	now := time.Now().Unix()
+	currentBucket := bucketStart(now)
+	oldBucket := currentBucket - 3600
+	emptyOldBucket := currentBucket - 7200
+
+	oldEntry := &atomicBucket{}
+	oldEntry.add(Sample{Model: "gpt-4.1", Group: "default", LatencyMs: 400, Success: true})
+	hotBuckets.Store(bucketKey{model: "gpt-4.1", group: "default", bucketTs: oldBucket}, oldEntry)
+
+	hotBuckets.Store(bucketKey{model: "gpt-4.1", group: "default", bucketTs: emptyOldBucket}, &atomicBucket{})
+
+	activeEntry := &atomicBucket{}
+	activeEntry.add(Sample{Model: "gpt-4.1", Group: "default", LatencyMs: 600, Success: true})
+	activeEntry.add(Sample{Model: "gpt-4.1", Group: "default", LatencyMs: 900, Success: false})
+	hotBuckets.Store(bucketKey{model: "gpt-4.1", group: "default", bucketTs: currentBucket}, activeEntry)
+
+	before, err := QuerySummaryBuckets(emptyOldBucket, now, nil)
+	require.NoError(t, err)
+	require.Len(t, before, 2)
+
+	FlushAll()
+
+	afterFlush, err := QuerySummaryBuckets(emptyOldBucket, now, nil)
+	require.NoError(t, err)
+	assert.Equal(t, before, afterFlush)
+
+	persisted, err := model.GetPerfMetricsSummaryBucketsAll(emptyOldBucket, now, nil)
+	require.NoError(t, err)
+	require.Len(t, persisted, 2)
+	assert.Equal(t, int64(1), persisted[0].RequestCount)
+	assert.Equal(t, int64(2), persisted[1].RequestCount)
+
+	_, oldStillPresent := hotBuckets.Load(bucketKey{model: "gpt-4.1", group: "default", bucketTs: oldBucket})
+	assert.False(t, oldStillPresent)
+	_, emptyOldStillPresent := hotBuckets.Load(bucketKey{model: "gpt-4.1", group: "default", bucketTs: emptyOldBucket})
+	assert.False(t, emptyOldStillPresent)
+	rawActive, activeStillPresent := hotBuckets.Load(bucketKey{model: "gpt-4.1", group: "default", bucketTs: currentBucket})
+	require.True(t, activeStillPresent)
+	assert.Zero(t, rawActive.(*atomicBucket).snapshot().requestCount)
+
+	// New samples in the same active hour accumulate cleanly and flush incrementally.
+	activeEntry.add(Sample{Model: "gpt-4.1", Group: "default", LatencyMs: 300, Success: true})
+	liveMerged, err := QuerySummaryBuckets(currentBucket, now, nil)
+	require.NoError(t, err)
+	require.Len(t, liveMerged, 1)
+	assert.Equal(t, int64(3), liveMerged[0].RequestCount)
+	assert.Equal(t, int64(2), liveMerged[0].SuccessCount)
+	assert.Equal(t, int64(1800), liveMerged[0].TotalLatencyMs)
+
+	FlushAll()
+	afterSecondFlush, err := QuerySummaryBuckets(currentBucket, now, nil)
+	require.NoError(t, err)
+	assert.Equal(t, liveMerged, afterSecondFlush)
+}
+
+func TestFlushSettingConcurrentAccess(t *testing.T) {
+	cfg := config.GlobalConfig.Get("perf_metrics_setting")
+	require.NotNil(t, cfg)
+	saved, err := config.ConfigToMap(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		defer common.OptionMapRWMutex.Unlock()
+		require.NoError(t, config.UpdateConfigFromMap(cfg, saved))
+	})
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for _, bucket := range []string{"minute", "5min", "hour"} {
+			common.OptionMapRWMutex.Lock()
+			_ = config.UpdateConfigFromMap(cfg, map[string]string{
+				"enabled":        "true",
+				"flush_interval": "5",
+				"bucket_time":    bucket,
+			})
+			common.OptionMapRWMutex.Unlock()
+		}
+	})
+	wg.Go(func() {
+		for range 50 {
+			_ = perf_metrics_setting.GetSetting()
+			secs := perf_metrics_setting.GetBucketSeconds()
+			assert.Contains(t, []int64{60, 300, 3600}, secs)
+			assert.GreaterOrEqual(t, perf_metrics_setting.GetFlushIntervalMinutes(), 1)
+		}
+	})
+	wg.Wait()
 }

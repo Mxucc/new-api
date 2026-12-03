@@ -215,24 +215,34 @@ export function PelicanHistoryDialog(props: PelicanHistoryDialogProps) {
                 data-testid={`pelican-history-run-${run.id}`}
                 title={t('Preview')}
                 onClick={() => props.onPreview(run.id)}
-                className='hover:bg-muted flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 rounded px-1 py-1.5 text-left text-xs transition-colors'
+                className='hover:bg-muted flex min-w-0 flex-1 flex-col gap-1 rounded px-1 py-1.5 text-left text-xs transition-colors'
               >
-                <span className='text-muted-foreground'>
-                  {formatTimestamp(run.created_at)}
-                </span>
-                <span className='flex items-center gap-3'>
-                  <StatusBadge
-                    label={t(iqVerdictLabelKey(run.verdict))}
-                    variant={iqVerdictVariant(run.verdict)}
-                    copyable={false}
-                  />
-                  <span className='tabular-nums'>
-                    {t('IQ score')} {run.score}
+                <span className='flex w-full flex-wrap items-center justify-between gap-2'>
+                  <span className='text-muted-foreground'>
+                    {formatTimestamp(run.created_at)}
                   </span>
-                  <span className='text-muted-foreground tabular-nums'>
-                    {formatLatency(run.latency_ms)}
+                  <span className='flex items-center gap-3'>
+                    <StatusBadge
+                      label={t(iqVerdictLabelKey(run.verdict))}
+                      variant={iqVerdictVariant(run.verdict)}
+                      copyable={false}
+                    />
+                    <span className='tabular-nums'>
+                      {t('IQ score')} {run.score}
+                    </span>
+                    <span className='text-muted-foreground tabular-nums'>
+                      {formatLatency(run.latency_ms)}
+                    </span>
                   </span>
                 </span>
+                {run.error ? (
+                  <span
+                    className='text-destructive w-full break-words'
+                    data-testid={`pelican-history-error-${run.id}`}
+                  >
+                    {run.error}
+                  </span>
+                ) : null}
               </button>
               {props.isAdmin ? (
                 <Button
