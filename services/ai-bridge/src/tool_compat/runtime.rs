@@ -236,7 +236,8 @@ pub async fn forward_gpt_responses_nonstream(
             Some(&err_msg),
         );
         let config = attempt_ctx.config.clone();
-        return response_from_upstream(&state, &config, attempt_ctx, upstream, permit, queued).await;
+        return response_from_upstream(&state, &config, attempt_ctx, upstream, permit, queued)
+            .await;
     }
 
     let mut raw_upstream_text = String::from_utf8_lossy(&upstream.body).into_owned();

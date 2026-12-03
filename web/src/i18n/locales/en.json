@@ -8559,5 +8559,19 @@
     "Raw Upstream Payload / SSE Stream": "Raw Upstream Payload / SSE Stream",
     "Final Bridged Response Summary": "Final Bridged Response Summary",
     "Sanitized Request Headers": "Sanitized Request Headers"
-  }
+  },
+  "Multiplier limit": "Multiplier limit",
+  "Max group multiplier": "Max group multiplier",
+  "Optionally cap the maximum group multiplier this API key can use.": "Optionally cap the maximum group multiplier this API key can use.",
+  "e.g. 1": "e.g. 1",
+  "Multiplier limit must be between 0 and {{max}}": "Multiplier limit must be between 0 and {{max}}",
+  "Enter the maximum group multiplier allowed for this API key.": "Enter the maximum group multiplier allowed for this API key.",
+  "All {{total}} candidate Auto groups exceed {{max}}x; requests with this API key will be paused.": "All {{total}} candidate Auto groups exceed {{max}}x; requests with this API key will be paused.",
+  "Auto will only dispatch to {{eligible}} of {{total}} candidate groups within {{max}}x.": "Auto will only dispatch to {{eligible}} of {{total}} candidate groups within {{max}}x.",
+  "Auto will only dispatch to groups with a multiplier of {{max}}x or lower.": "Auto will only dispatch to groups with a multiplier of {{max}}x or lower.",
+  "Current group multiplier ({{ratio}}x) exceeds {{max}}x; requests with this API key will be paused.": "Current group multiplier ({{ratio}}x) exceeds {{max}}x; requests with this API key will be paused.",
+  "Requests are paused automatically when the group multiplier exceeds {{max}}x.": "Requests are paused automatically when the group multiplier exceeds {{max}}x.",
+  "{{group}} — Paused: group multiplier ({{ratio}}x) exceeds limit ({{max}}x)": "{{group}} — Paused: group multiplier ({{ratio}}x) exceeds limit ({{max}}x)",
+  "{{group}} (multiplier limit: ≤{{max}}x)": "{{group}} (multiplier limit: ≤{{max}}x)",
+  "Automatically selects available groups up to {{max}}x with circuit breaker mechanism": "Automatically selects available groups up to {{max}}x with circuit breaker mechanism"
 }

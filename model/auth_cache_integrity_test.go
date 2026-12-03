@@ -105,7 +105,8 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 			allowIPs := "192.168.0.0/16"
 			token := Token{UserId: user.Id, Key: "cache-integrity-token", Status: common.TokenStatusEnabled,
 				ExpiredTime: -1, RemainQuota: 100, ModelLimitsEnabled: true, ModelLimits: "allowed-model",
-				AllowIps: &allowIPs, Group: "auto", AutoGroups: `["default"]`}
+				AllowIps: &allowIPs, Group: "auto", AutoGroups: `["default"]`,
+				RatioLimitEnabled: true, MaxGroupRatio: 1.25}
 			require.NoError(t, DB.Create(&token).Error)
 			t.Cleanup(func() { assert.NoError(t, db.Unscoped().Delete(&token).Error) })
 			_, err = GetTokenByKey(token.Key, false)
@@ -120,6 +121,8 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 					{"UnlimitedQuota": "true", "AllowUserQuotaQuery": "true"},
 					{"ModelLimitsEnabled": "false", "ModelLimits": "", "AllowIps": ""},
 					{"Group": "privileged", "AutoGroups": `["privileged"]`, "CrossGroupRetry": "true"},
+					{"RatioLimitEnabled": "false", "MaxGroupRatio": "999"},
+					{"MaxGroupRatio": "NaN"},
 					{"Status": common.TokenStatusDisabled, "ExpiredTime": 1},
 					{"UnlimitedQuota": "garbage"},
 					{"DeletedAt": time.Now().Format(time.RFC3339)},
@@ -140,6 +143,8 @@ func TestAuthCacheIntegrityDatabaseMatrix(t *testing.T) {
 					assert.Equal(t, token.Group, cached.Group)
 					assert.Equal(t, token.AutoGroups, cached.AutoGroups)
 					assert.False(t, cached.CrossGroupRetry)
+					assert.True(t, cached.RatioLimitEnabled)
+					assert.InDelta(t, 1.25, cached.MaxGroupRatio, 1e-6)
 					assert.Equal(t, token.Status, cached.Status)
 					assert.Equal(t, token.ExpiredTime, cached.ExpiredTime)
 					assert.Equal(t, 30, cached.RemainQuota)

@@ -648,6 +648,77 @@ fn upstream_error_log_dir(config: &Config, upstream_status: Option<u16>) -> Path
     config.bad_gateway_log_dir.clone()
 }
 
+pub(crate) fn prune_expired_forensic_logs(
+    directory: &Path,
+    retention: Duration,
+    now: SystemTime,
+) -> usize {
+    let now_secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let cutoff_secs = now_secs.saturating_sub(retention.as_secs());
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+
+    let mut removed = 0_usize;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(file_unix_secs) = parse_forensic_minute_log_unix_secs(name) else {
+            continue;
+        };
+        if file_unix_secs < cutoff_secs && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn parse_forensic_minute_log_unix_secs(filename: &str) -> Option<u64> {
+    if filename.len() != 18 || !filename.is_ascii() || !filename.ends_with("Z.log") {
+        return None;
+    }
+    if filename.as_bytes().get(8) != Some(&b'-') {
+        return None;
+    }
+    let year: i32 = filename[0..4].parse().ok()?;
+    let month: u32 = filename[4..6].parse().ok()?;
+    let day: u32 = filename[6..8].parse().ok()?;
+    let hour: u64 = filename[9..11].parse().ok()?;
+    let minute: u64 = filename[11..13].parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3_600 + minute * 60)
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
 fn replay_cyber_policy_ip_counts(path: &Path) -> Result<HashMap<IpAddr, usize>> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -765,6 +836,7 @@ mod tests {
             external_auth_cookie_secure: false,
             config_reload_interval: None,
             auto_restart_interval: None,
+            shutdown_drain_timeout: Some(Duration::from_secs(30)),
             request_timeout: None,
             connect_timeout: Duration::from_secs(1),
             heartbeat_interval: Duration::from_secs(15),
@@ -801,6 +873,7 @@ mod tests {
             forensic_max_body_bytes: 256 * 1024,
             forensic_max_records_per_minute: 120,
             forensic_include_api_key: false,
+            forensic_retention: Some(Duration::from_secs(7 * 86_400)),
             internal_header_prefix: "x-ai-bridge-".to_owned(),
             image_response_mode: crate::config::ImageResponseMode::Auto,
             debug_output: false,
@@ -1197,5 +1270,31 @@ mod tests {
 
         let _ = std::fs::remove_file(&reloaded_path);
         let _ = std::fs::remove_file(&white_path);
+    }
+
+    #[test]
+    fn prune_expired_forensic_logs_removes_only_expired_minute_files() {
+        let dir = unique_temp_dir("retention");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now_secs = 1_764_800_000_u64;
+        let expired_name = bad_gateway_request_log_filename(now_secs - 8 * 86_400);
+        let fresh_name = bad_gateway_request_log_filename(now_secs - 2 * 86_400);
+        let expired_path = dir.join(&expired_name);
+        let fresh_path = dir.join(&fresh_name);
+        let unrelated_path = dir.join("black.txt");
+
+        std::fs::write(&expired_path, "{}\n").unwrap();
+        std::fs::write(&fresh_path, "{}\n").unwrap();
+        std::fs::write(&unrelated_path, "sk-keep\n").unwrap();
+
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(now_secs);
+        let removed = prune_expired_forensic_logs(&dir, Duration::from_secs(7 * 86_400), now);
+
+        assert_eq!(removed, 1);
+        assert!(!expired_path.exists());
+        assert!(fresh_path.exists());
+        assert!(unrelated_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

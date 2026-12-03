@@ -119,6 +119,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | `AI_BRIDGE_ADMIN_CONFIG_FILE` | `<可执行文件目录>/admin-config.env` | 管理控制台运行时配置覆盖文件；使用私有权限和原子替换，只接受 allowlist 配置，建议放在服务账号可写的持久化目录 |
 | `AI_BRIDGE_CONFIG_RELOAD_INTERVAL_SECS` | `300` | 运行时重新读取 `.env` 的间隔；`0` 表示关闭热加载。监听地址、日志输出与冷却清理 TTL 仍需重启才会生效 |
 | `AI_BRIDGE_AUTO_RESTART_INTERVAL_SECS` | `0` | 周期性自重启间隔；`0` 表示关闭。`.env.example` 设置为 `86400`，到期后进程会优雅退出，需要外部 supervisor 重新拉起 |
+| `AI_BRIDGE_SHUTDOWN_DRAIN_TIMEOUT_SECS` | `30` | 优雅退出时的最大排空等待秒数；超时后强制结束残留连接并退出以便 supervisor 立即重启，`0` 表示不限时等待 |
+| `AI_BRIDGE_FORENSIC_RETENTION_DAYS` | `7` | `AI_BRIDGE_502_LOG_DIR` 与 `AI_BRIDGE_503_LOG_DIR` 下按分钟 JSONL 日志的保留天数；`0` 表示关闭自动清理 |
 | `AI_BRIDGE_RATE_LIMITER_IDLE_TTL_SECS` | `600` | API key 冷却条目空闲多久后可被回收 |
 | `AI_BRIDGE_RATE_LIMITER_CLEANUP_INTERVAL_SECS` | `60` | 空闲 API key 冷却条目的清理检查间隔 |
 | `AI_BRIDGE_RATE_LIMITER_MAX_ENTRIES` | `10000` | RateLimiter 最多保留的身份条目数；饱和后新身份使用无状态 permit，避免高基数内存增长 |

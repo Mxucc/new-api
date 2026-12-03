@@ -55,7 +55,7 @@ jobs:
           if [ -z "${version}" ]; then
             version="main-$(date -u +'%Y%m%d')-${short_sha}"
           fi
-          echo "VERSION=${version}" > VERSION
+          printf '%s\n' "${version}" > VERSION
           {
             echo "name=${image}"
             echo "version=${version}"

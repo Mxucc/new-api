@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
+import type { TFunction } from 'i18next'
 import { ChevronDown, KeyRound, Settings2, WalletCards } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useForm, type SubmitErrorHandler } from 'react-hook-form'
@@ -72,6 +73,7 @@ import {
   translateServerText,
 } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   createApiKey,
@@ -81,6 +83,7 @@ import {
 } from '../api'
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
+  MAX_TOKEN_GROUP_RATIO_LIMIT,
   getApiKeyFormSchema,
   type ApiKeyFormValues,
   getApiKeyFormDefaultValues,
@@ -99,6 +102,109 @@ type ApiKeyMutateDrawerProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   currentRow?: ApiKey
+}
+
+type RatioLimitStatusHint = {
+  text: string
+  tone: 'muted' | 'warning'
+}
+
+function getRatioLimitStatusHint(params: {
+  t: TFunction
+  selectedGroup?: string
+  autoGroupsMode: 'inherit' | 'custom'
+  watchedAutoGroups: string[]
+  globalAutoGroups: string[]
+  groups: ApiKeyGroupOption[]
+  userAccountGroup: string
+  maxGroupRatio?: number
+}): RatioLimitStatusHint {
+  const rawMax = params.maxGroupRatio
+  if (
+    rawMax === undefined ||
+    !Number.isFinite(rawMax) ||
+    rawMax < 0 ||
+    rawMax > MAX_TOKEN_GROUP_RATIO_LIMIT
+  ) {
+    return {
+      text: params.t(
+        'Enter the maximum group multiplier allowed for this API key.'
+      ),
+      tone: 'muted',
+    }
+  }
+  const cap = Number(rawMax.toFixed(6))
+  if (params.selectedGroup === 'auto') {
+    const candidateNames =
+      params.autoGroupsMode === 'custom'
+        ? params.watchedAutoGroups
+        : params.globalAutoGroups
+    const ratiosByGroup = new Map<string, number>()
+    for (const option of params.groups) {
+      if (typeof option.ratio === 'number') {
+        ratiosByGroup.set(option.value, option.ratio)
+      }
+    }
+    let totalCandidates = 0
+    let eligibleCandidates = 0
+    for (const name of candidateNames) {
+      const ratio = ratiosByGroup.get(name)
+      if (ratio === undefined) continue
+      totalCandidates++
+      if (ratio <= cap + 1e-9) {
+        eligibleCandidates++
+      }
+    }
+    if (totalCandidates > 0 && eligibleCandidates === 0) {
+      return {
+        text: params.t(
+          'All {{total}} candidate Auto groups exceed {{max}}x; requests with this API key will be paused.',
+          { total: totalCandidates, max: cap }
+        ),
+        tone: 'warning',
+      }
+    }
+    if (totalCandidates > 0 && eligibleCandidates < totalCandidates) {
+      return {
+        text: params.t(
+          'Auto will only dispatch to {{eligible}} of {{total}} candidate groups within {{max}}x.',
+          { eligible: eligibleCandidates, total: totalCandidates, max: cap }
+        ),
+        tone: 'muted',
+      }
+    }
+    return {
+      text: params.t(
+        'Auto will only dispatch to groups with a multiplier of {{max}}x or lower.',
+        { max: cap }
+      ),
+      tone: 'muted',
+    }
+  }
+
+  const effectiveGroup = params.selectedGroup || params.userAccountGroup
+  const groupOption = params.groups.find(
+    (option) => option.value === effectiveGroup
+  )
+  if (
+    typeof groupOption?.ratio === 'number' &&
+    groupOption.ratio > cap + 1e-9
+  ) {
+    return {
+      text: params.t(
+        'Current group multiplier ({{ratio}}x) exceeds {{max}}x; requests with this API key will be paused.',
+        { ratio: groupOption.ratio, max: cap }
+      ),
+      tone: 'warning',
+    }
+  }
+  return {
+    text: params.t(
+      'Requests are paused automatically when the group multiplier exceeds {{max}}x.',
+      { max: cap }
+    ),
+    tone: 'muted',
+  }
 }
 
 export function ApiKeysMutateDrawer({
@@ -368,7 +474,21 @@ export function ApiKeysMutateDrawer({
     ? t('Enter quota in tokens')
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
   const autoGroupsMode = form.watch('auto_groups_mode')
+  const watchedAutoGroups = form.watch('auto_groups')
+  const ratioLimitEnabled = form.watch('ratio_limit_enabled')
+  const maxGroupRatio = form.watch('max_group_ratio')
   const unlimitedQuota = form.watch('unlimited_quota')
+  const userAccountGroup = useAuthStore((state) => state.user?.group || '')
+  const ratioLimitHint = getRatioLimitStatusHint({
+    t,
+    selectedGroup,
+    autoGroupsMode,
+    watchedAutoGroups,
+    globalAutoGroups,
+    groups,
+    userAccountGroup,
+    maxGroupRatio,
+  })
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -508,6 +628,86 @@ export function ApiKeysMutateDrawer({
                           onCheckedChange={field.onChange}
                         />
                       </FormControl>
+                    </FormItem>
+                  )}
+                />
+              )}
+
+              <FormField
+                control={form.control}
+                name='ratio_limit_enabled'
+                render={({ field }) => (
+                  <FormItem className={sideDrawerSwitchItemClassName()}>
+                    <div className='flex flex-col gap-0.5'>
+                      <FormLabel className='text-sm'>
+                        {t('Multiplier limit')}
+                      </FormLabel>
+                      <FormDescription className='line-clamp-2 text-xs sm:line-clamp-none'>
+                        {t(
+                          'Optionally cap the maximum group multiplier this API key can use.'
+                        )}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={(checked) => {
+                          field.onChange(checked)
+                          if (
+                            checked &&
+                            form.getValues('max_group_ratio') === undefined
+                          ) {
+                            form.setValue('max_group_ratio', 1, {
+                              shouldDirty: true,
+                              shouldValidate: true,
+                            })
+                          }
+                        }}
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+
+              {ratioLimitEnabled && (
+                <FormField
+                  control={form.control}
+                  name='max_group_ratio'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel>{t('Max group multiplier')}</FormLabel>
+                      <FormControl>
+                        <Input
+                          type='number'
+                          min='0'
+                          max={String(MAX_TOKEN_GROUP_RATIO_LIMIT)}
+                          step='0.01'
+                          name={field.name}
+                          ref={field.ref}
+                          onBlur={field.onBlur}
+                          value={field.value ?? ''}
+                          placeholder={t('e.g. 1')}
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            if (raw === '') {
+                              field.onChange(undefined)
+                              return
+                            }
+                            const parsed = Number.parseFloat(raw)
+                            field.onChange(
+                              Number.isNaN(parsed) ? undefined : parsed
+                            )
+                          }}
+                        />
+                      </FormControl>
+                      <FormDescription
+                        className={cn(
+                          ratioLimitHint.tone === 'warning' && 'text-warning'
+                        )}
+                      >
+                        {ratioLimitHint.text}
+                      </FormDescription>
+                      <FormMessage />
                     </FormItem>
                   )}
                 />

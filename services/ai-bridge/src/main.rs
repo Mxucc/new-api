@@ -44,26 +44,31 @@ async fn main() -> Result<()> {
     let upstream_base_url = config.upstream_base_url.clone();
     let reload_interval = config.config_reload_interval;
     let auto_restart_interval = config.auto_restart_interval;
+    let shutdown_drain_timeout = config.shutdown_drain_timeout;
     let app_state = Arc::new(AppState::new_with_observability(config, observability)?);
     if let Some(interval) = reload_interval {
         spawn_config_reload_task(app_state.clone(), interval);
     }
+    spawn_forensic_retention_task(app_state.clone());
 
-    let app = admin::mount_routes(mount_protocol_routes(Router::new())).with_state(app_state.clone());
+    let app =
+        admin::mount_routes(mount_protocol_routes(Router::new())).with_state(app_state.clone());
 
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     info!(
         listen_addr = %listen_addr,
         upstream_base_url = %upstream_base_url,
         auto_restart_interval_secs = auto_restart_interval.map(|interval| interval.as_secs()),
+        shutdown_drain_timeout_secs = shutdown_drain_timeout.map(|timeout| timeout.as_secs()),
         "ai-bridge proxy started"
     );
 
-    axum::serve(
+    serve_with_bounded_graceful_shutdown(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app,
+        shutdown_signal(auto_restart_interval),
+        shutdown_drain_timeout,
     )
-    .with_graceful_shutdown(shutdown_signal(auto_restart_interval))
     .await?;
 
     if !app_state
@@ -78,6 +83,110 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+const FORENSIC_RETENTION_CHECK_INTERVAL: Duration = Duration::from_secs(3_600);
+
+fn spawn_forensic_retention_task(app_state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            let config = app_state.config_snapshot();
+            if let Some(retention) = config.forensic_retention {
+                let bad_gateway_dir = config.bad_gateway_log_dir.clone();
+                let service_unavailable_dir = config.service_unavailable_log_dir.clone();
+                let now = std::time::SystemTime::now();
+                let prune_result = tokio::task::spawn_blocking(move || {
+                    let removed_502 = forensic_writer::prune_expired_forensic_logs(
+                        &bad_gateway_dir,
+                        retention,
+                        now,
+                    );
+                    let removed_503 = if service_unavailable_dir != bad_gateway_dir {
+                        forensic_writer::prune_expired_forensic_logs(
+                            &service_unavailable_dir,
+                            retention,
+                            now,
+                        )
+                    } else {
+                        0
+                    };
+                    removed_502 + removed_503
+                })
+                .await;
+
+                match prune_result {
+                    Ok(removed) if removed > 0 => {
+                        info!(
+                            event = "forensic_logs_pruned",
+                            removed_files = removed,
+                            retention_secs = retention.as_secs(),
+                            "pruned expired forensic minute log files"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(join_error) => {
+                        warn!(
+                            event = "forensic_retention_task_panicked",
+                            error = %join_error,
+                            "forensic log retention task panicked"
+                        );
+                    }
+                }
+            }
+
+            tokio::time::sleep(FORENSIC_RETENTION_CHECK_INTERVAL).await;
+        }
+    });
+}
+
+async fn serve_with_bounded_graceful_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    signal: F,
+    shutdown_drain_timeout: Option<Duration>,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let serve = std::future::IntoFuture::into_future(
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            signal.await;
+            let _ = shutdown_tx.send(true);
+        }),
+    );
+    tokio::pin!(serve);
+
+    let drain_deadline = async {
+        match shutdown_drain_timeout {
+            Some(timeout) => {
+                while !*shutdown_rx.borrow_and_update() {
+                    if shutdown_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                tokio::time::sleep(timeout).await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(drain_deadline);
+
+    tokio::select! {
+        result = &mut serve => result,
+        () = &mut drain_deadline => {
+            warn!(
+                event = "graceful_shutdown_drain_timeout",
+                drain_timeout_secs = shutdown_drain_timeout.map(|timeout| timeout.as_secs()),
+                "graceful shutdown drain timed out with open connections; exiting for supervisor restart"
+            );
+            Ok(())
+        }
+    }
 }
 
 fn spawn_config_reload_task(app_state: Arc<AppState>, interval: Duration) {
@@ -241,5 +350,73 @@ mod tests {
     #[test]
     fn admin_routes_can_be_mounted_with_protocol_routes() {
         let _router = admin::mount_routes(mount_protocol_routes(Router::<Arc<AppState>>::new()));
+    }
+
+    #[tokio::test]
+    async fn bounded_graceful_shutdown_exits_even_when_stream_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let connected_tx = Arc::new(std::sync::Mutex::new(Some(connected_tx)));
+
+        let app = Router::new()
+            .route(
+                "/healthz",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
+            )
+            .route(
+                "/stall",
+                axum::routing::get({
+                    let connected_tx = connected_tx.clone();
+                    move || {
+                        let connected_tx = connected_tx.clone();
+                        async move {
+                            if let Some(tx) = connected_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let stream = async_stream::stream! {
+                                yield Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"data: first\n\n"));
+                                std::future::pending::<()>().await;
+                            };
+                            axum::body::Body::from_stream(stream)
+                        }
+                    }
+                }),
+            );
+
+        let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            serve_with_bounded_graceful_shutdown(
+                listener,
+                app,
+                async move {
+                    let _ = trigger_rx.await;
+                },
+                Some(Duration::from_millis(80)),
+            )
+            .await
+        });
+
+        let client = reqwest::Client::new();
+        let health = client
+            .get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), axum::http::StatusCode::OK);
+
+        let _stalled_resp = client
+            .get(format!("http://{addr}/stall"))
+            .send()
+            .await
+            .unwrap();
+        connected_rx.await.unwrap();
+
+        let _ = trigger_tx.send(());
+        let exited = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server must exit within drain timeout even with stalled stream")
+            .unwrap();
+        assert!(exited.is_ok());
     }
 }

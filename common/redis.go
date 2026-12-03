@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"strconv"
@@ -139,6 +140,11 @@ func RedisHSetObj(key string, obj any, expiration time.Duration) error {
 			continue
 		}
 
+		if value.Kind() == reflect.Float32 || value.Kind() == reflect.Float64 {
+			data[field.Name] = strconv.FormatFloat(value.Float(), 'f', -1, 64)
+			continue
+		}
+
 		// 其他类型直接转换为字符串
 		data[field.Name] = fmt.Sprintf("%v", value.Interface())
 	}
@@ -218,6 +224,12 @@ func RedisHGetObj(key string, obj any) error {
 					return fmt.Errorf("failed to parse bool field %s: %w", fieldName, err)
 				}
 				fieldValue.SetBool(boolValue)
+			case reflect.Float32, reflect.Float64:
+				floatValue, err := strconv.ParseFloat(value, 64)
+				if err != nil || math.IsNaN(floatValue) || math.IsInf(floatValue, 0) {
+					return fmt.Errorf("failed to parse float field %s", fieldName)
+				}
+				fieldValue.SetFloat(floatValue)
 			case reflect.Struct:
 				// Special handling for gorm.DeletedAt
 				if fieldValue.Type().String() == "gorm.DeletedAt" {

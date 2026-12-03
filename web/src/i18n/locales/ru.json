@@ -8559,5 +8559,19 @@
     "Raw Upstream Payload / SSE Stream": "Raw Upstream Payload / SSE Stream",
     "Final Bridged Response Summary": "Final Bridged Response Summary",
     "Sanitized Request Headers": "Sanitized Request Headers"
-  }
+  },
+  "Multiplier limit": "Лимит множителя",
+  "Max group multiplier": "Максимальный множитель группы",
+  "Optionally cap the maximum group multiplier this API key can use.": "При необходимости ограничьте максимальный множитель группы для этого API-ключа.",
+  "e.g. 1": "напр., 1",
+  "Multiplier limit must be between 0 and {{max}}": "Лимит множителя должен быть в диапазоне от 0 до {{max}}",
+  "Enter the maximum group multiplier allowed for this API key.": "Введите максимальный допустимый множитель группы для этого API-ключа.",
+  "All {{total}} candidate Auto groups exceed {{max}}x; requests with this API key will be paused.": "Все {{total}} групп-кандидатов Auto превышают {{max}}x; запросы с этим API-ключом будут приостановлены.",
+  "Auto will only dispatch to {{eligible}} of {{total}} candidate groups within {{max}}x.": "Auto будет направлять запросы только в {{eligible}} из {{total}} групп-кандидатов в пределах {{max}}x.",
+  "Auto will only dispatch to groups with a multiplier of {{max}}x or lower.": "Auto будет использовать только группы с множителем не выше {{max}}x.",
+  "Current group multiplier ({{ratio}}x) exceeds {{max}}x; requests with this API key will be paused.": "Множитель текущей группы ({{ratio}}x) превышает {{max}}x; запросы с этим API-ключом будут приостановлены.",
+  "Requests are paused automatically when the group multiplier exceeds {{max}}x.": "Запросы автоматически приостанавливаются, если множитель группы превышает {{max}}x.",
+  "{{group}} — Paused: group multiplier ({{ratio}}x) exceeds limit ({{max}}x)": "{{group}} — Приостановлен: множитель группы ({{ratio}}x) превышает лимит ({{max}}x)",
+  "{{group}} (multiplier limit: ≤{{max}}x)": "{{group}} (лимит множителя: ≤{{max}}x)",
+  "Automatically selects available groups up to {{max}}x with circuit breaker mechanism": "Автоматически выбирает доступные группы до {{max}}x с механизмом автоматического размыкателя"
 }

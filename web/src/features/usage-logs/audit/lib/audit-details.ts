@@ -120,6 +120,10 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Auto Group Chain')
     case 'cross_group_retry':
       return t('Cross-group retry')
+    case 'ratio_limit_enabled':
+      return t('Multiplier limit')
+    case 'max_group_ratio':
+      return t('Max group multiplier')
     case 'sourceId':
       return t('Source ID')
     case 'id':

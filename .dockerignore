@@ -16,3 +16,9 @@ docs
 !services/*/.env.example
 !web/.env.example
 /services/*/target
+.DS_Store
+**/.DS_Store
+output
+.codex-tasks
+.playwright-cli
+DEEIX-Chat-B1

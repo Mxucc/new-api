@@ -28,6 +28,8 @@ import type { ApiKey, ApiKeyFormData } from '../types'
 // Form Schema
 // ============================================================================
 
+export const MAX_TOKEN_GROUP_RATIO_LIMIT = 1_000_000
+
 export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
   const autoGroupLimit =
     Number.isInteger(maxAutoGroups) && maxAutoGroups > 0 ? maxAutoGroups : 5
@@ -45,6 +47,8 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
       auto_groups_mode: z.enum(['inherit', 'custom']),
       auto_groups: z.array(z.string()),
       cross_group_retry: z.boolean().optional(),
+      ratio_limit_enabled: z.boolean(),
+      max_group_ratio: z.number().optional(),
       tokenCount: z.number().min(1).optional(),
     })
     .superRefine((data, ctx) => {
@@ -77,6 +81,23 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
             code: 'custom',
             path: ['auto_groups'],
             message: t('Auto groups must not contain duplicates'),
+          })
+        }
+      }
+
+      if (data.ratio_limit_enabled) {
+        if (
+          data.max_group_ratio === undefined ||
+          !Number.isFinite(data.max_group_ratio) ||
+          data.max_group_ratio < 0 ||
+          data.max_group_ratio > MAX_TOKEN_GROUP_RATIO_LIMIT
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['max_group_ratio'],
+            message: t('Multiplier limit must be between 0 and {{max}}', {
+              max: MAX_TOKEN_GROUP_RATIO_LIMIT,
+            }),
           })
         }
       }
@@ -116,6 +137,8 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   auto_groups_mode: 'inherit',
   auto_groups: [],
   cross_group_retry: true,
+  ratio_limit_enabled: false,
+  max_group_ratio: 1,
   tokenCount: 1,
 }
 
@@ -160,6 +183,10 @@ export function transformFormDataToPayload(
         ? data.auto_groups
         : [],
     cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
+    ratio_limit_enabled: data.ratio_limit_enabled,
+    max_group_ratio: data.ratio_limit_enabled
+      ? Number((data.max_group_ratio ?? 0).toFixed(6))
+      : 0,
   }
 }
 
@@ -195,6 +222,10 @@ export function transformApiKeyToFormDefaults(
     auto_groups_mode: autoGroupsMode,
     auto_groups: autoGroups,
     cross_group_retry: !!apiKey.cross_group_retry,
+    ratio_limit_enabled: !!apiKey.ratio_limit_enabled,
+    max_group_ratio: apiKey.ratio_limit_enabled
+      ? (apiKey.max_group_ratio ?? 0)
+      : 1,
     tokenCount: 1,
   }
 }

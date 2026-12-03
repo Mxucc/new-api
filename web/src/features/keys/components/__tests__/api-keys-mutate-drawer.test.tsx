@@ -304,6 +304,8 @@ describe('API key expiry across editing sessions', () => {
         model_limits: '',
         allow_ips: '',
         allow_user_quota_query: true,
+        ratio_limit_enabled: false,
+        max_group_ratio: 0,
       }
       const second = { ...first, id: 2, name: 'non-expiring', expired_time: -1 }
       let resolveDetail!: (value: { data: unknown }) => void
@@ -422,5 +424,46 @@ describe('API keys mutate drawer user quota query switch', () => {
     fireEvent.click(findButton('Save changes', true))
     await waitFor(() => expect(createdPayloads).toHaveLength(1))
     expect(createdPayloads[0]?.allow_user_quota_query).toBe(false)
+  })
+})
+
+describe('API keys mutate drawer multiplier limit', () => {
+  test('toggles multiplier limit on, shows Auto candidate filtering hint, and submits max_group_ratio', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer()
+
+    const ratioSwitch = screen.getByRole('switch', { name: 'Multiplier limit' })
+    expect(ratioSwitch).not.toBeChecked()
+    fireEvent.click(ratioSwitch)
+    expect(ratioSwitch).toBeChecked()
+
+    const maxInput = getControlByLabel(
+      'Max group multiplier' as 'Name'
+    ) as HTMLInputElement
+    expect(maxInput).toHaveValue(1)
+    expect(
+      screen.getByText(
+        'Auto will only dispatch to 1 of 2 candidate groups within 1x.'
+      )
+    ).toBeVisible()
+
+    changeInput(maxInput, '0.5')
+    expect(
+      screen.getByText(
+        'All 2 candidate Auto groups exceed 0.5x; requests with this API key will be paused.'
+      )
+    ).toBeVisible()
+
+    changeInput(maxInput, '1.5')
+    changeInput(getControlByLabel('Name'), 'capped-auto')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]).toMatchObject({
+      name: 'capped-auto',
+      group: 'auto',
+      ratio_limit_enabled: true,
+      max_group_ratio: 1.5,
+    })
   })
 })

@@ -1,10 +1,12 @@
 package relay
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -45,6 +47,14 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	priceData, err := helper.ModelPriceHelper(c, info, tokens, meta)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+	}
+	if maxRatio, enabled := service.GetTokenRatioLimitFromContext(c); enabled &&
+		service.GroupRatioExceedsLimit(priceData.GroupRatioInfo.GroupRatio, maxRatio) {
+		return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgAuthTokenGroupRatioExceeded, map[string]any{
+			"Group":    info.UsingGroup,
+			"Ratio":    service.FormatGroupRatio(priceData.GroupRatioInfo.GroupRatio),
+			"MaxRatio": service.FormatGroupRatio(maxRatio),
+		})), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
 	if priceData.FreeModel {
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))

@@ -10,9 +10,18 @@ set -eu
 BIN_DIR="${SERVICES_BIN_DIR:-/usr/local/bin}"
 GATEWAY_BIN="${GATEWAY_BIN:-/new-api}"
 DATA_DIR="${SERVICES_DATA_DIR:-/data}"
-MAX_ATTEMPTS="${SERVICES_MAX_RESTART_ATTEMPTS:-5}"
+MAX_ATTEMPTS="${SERVICES_MAX_RESTART_ATTEMPTS:-0}"
 MAX_BACKOFF_SECONDS=60
 READY_TIMEOUT_SECONDS="${SERVICES_READY_TIMEOUT_SECONDS:-30}"
+HEALTHY_UPTIME_SECONDS="${SERVICES_HEALTHY_UPTIME_SECONDS:-60}"
+HEALTHCHECK_INTERVAL_SECONDS="${SERVICES_HEALTHCHECK_INTERVAL_SECONDS:-30}"
+HEALTHCHECK_FAILURES="${SERVICES_HEALTHCHECK_FAILURES:-3}"
+
+case "$MAX_ATTEMPTS" in '' | *[!0-9]*) MAX_ATTEMPTS=0 ;; esac
+case "$READY_TIMEOUT_SECONDS" in '' | *[!0-9]*) READY_TIMEOUT_SECONDS=30 ;; esac
+case "$HEALTHY_UPTIME_SECONDS" in '' | *[!0-9]*) HEALTHY_UPTIME_SECONDS=60 ;; esac
+case "$HEALTHCHECK_INTERVAL_SECONDS" in '' | *[!0-9]*) HEALTHCHECK_INTERVAL_SECONDS=30 ;; esac
+case "$HEALTHCHECK_FAILURES" in '' | *[!0-9]*) HEALTHCHECK_FAILURES=3 ;; esac
 
 log() { printf '[bundled-services] %s\n' "$*"; }
 
@@ -93,19 +102,33 @@ if [ -z "$(value_of INVITATIONS_DATABASE_URL)" ]; then
 	fi
 fi
 
+probe_http() {
+	address="$1"
+	path="$2"
+	if command -v wget >/dev/null 2>&1; then
+		wget -q -S --tries=1 -O /dev/null -T 3 "http://$address$path" 2>&1 | grep -Eq 'HTTP/[0-9.]+[[:space:]]+[1-4][0-9][0-9]'
+		return $?
+	fi
+	if command -v curl >/dev/null 2>&1; then
+		curl -sS -o /dev/null -D - -m 3 "http://$address$path" 2>&1 | grep -Eq 'HTTP/[0-9.]+[[:space:]]+[1-4][0-9][0-9]'
+		return $?
+	fi
+	return 0
+}
+
 # wait_ready returns as soon as the service answers HTTP, so the first proxied
 # request is not a race against the service's startup.
 wait_ready() {
 	name="$1"
 	address="$2"
 	path="$3"
-	if ! command -v wget >/dev/null 2>&1; then
-		log "wget is not available; not probing $name"
+	if ! command -v wget >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
+		log "neither wget nor curl is available; not probing $name"
 		return 0
 	fi
 	waited=0
 	while [ "$waited" -lt "$READY_TIMEOUT_SECONDS" ]; do
-		if wget -q -S -O /dev/null -T 2 "http://$address$path" 2>&1 | grep -q 'HTTP/'; then
+		if probe_http "$address" "$path"; then
 			log "$name is listening on $address"
 			return 0
 		fi
@@ -132,6 +155,8 @@ run_ai_bridge() {
 	export AI_BRIDGE_CYBER_POLICY_IP_BLACKLIST_FILE="${AI_BRIDGE_CYBER_POLICY_IP_BLACKLIST_FILE:-$DATA_DIR/ai-bridge/black_ip}"
 	export AI_BRIDGE_CYBER_POLICY_WHITELIST_FILE="${AI_BRIDGE_CYBER_POLICY_WHITELIST_FILE:-$DATA_DIR/ai-bridge/white.txt}"
 	export AI_BRIDGE_CYBER_POLICY_WHITE_LOG_FILE="${AI_BRIDGE_CYBER_POLICY_WHITE_LOG_FILE:-$DATA_DIR/ai-bridge/white_log}"
+	export AI_BRIDGE_502_LOG_DIR="${AI_BRIDGE_502_LOG_DIR:-$DATA_DIR/ai-bridge/log/502}"
+	export AI_BRIDGE_503_LOG_DIR="${AI_BRIDGE_503_LOG_DIR:-$DATA_DIR/ai-bridge/log/503}"
 	exec "$BIN_DIR/ai-bridge"
 }
 
@@ -159,6 +184,42 @@ run_connect() {
 # port_of extracts the port from a host:port listen address.
 port_of() { printf '%s' "${1##*:}"; }
 
+watch_health() {
+	name="$1"
+	address="$2"
+	path="$3"
+	target_pid="$4"
+	[ "$HEALTHCHECK_INTERVAL_SECONDS" -gt 0 ] || return 0
+	[ "$HEALTHCHECK_FAILURES" -gt 0 ] || return 0
+	if ! command -v wget >/dev/null 2>&1 && ! command -v curl >/dev/null 2>&1; then
+		return 0
+	fi
+	consecutive_failures=0
+	while kill -0 "$target_pid" 2>/dev/null; do
+		sleep "$HEALTHCHECK_INTERVAL_SECONDS"
+		kill -0 "$target_pid" 2>/dev/null || return 0
+		if probe_http "$address" "$path"; then
+			consecutive_failures=0
+			continue
+		fi
+		consecutive_failures=$((consecutive_failures + 1))
+		if [ "$consecutive_failures" -ge "$HEALTHCHECK_FAILURES" ]; then
+			log "$name on $address failed $consecutive_failures consecutive health checks; terminating pid $target_pid for restart"
+			kill -TERM "$target_pid" 2>/dev/null || true
+			waited_kill=0
+			while [ "$waited_kill" -lt 10 ] && kill -0 "$target_pid" 2>/dev/null; do
+				sleep 1
+				waited_kill=$((waited_kill + 1))
+			done
+			if kill -0 "$target_pid" 2>/dev/null; then
+				log "$name (pid $target_pid) did not exit after SIGTERM; sending SIGKILL"
+				kill -KILL "$target_pid" 2>/dev/null || true
+			fi
+			return 0
+		fi
+	done
+}
+
 # supervise keeps one bundled service running in its own background job.
 supervise() {
 	name="$1"
@@ -168,26 +229,50 @@ supervise() {
 	attempts=0
 	backoff=2
 	stopping=0
-	trap 'stopping=1; kill "${child:-0}" 2>/dev/null' TERM INT
+	watchdog=""
+	trap 'stopping=1; [ -n "$watchdog" ] && kill "$watchdog" 2>/dev/null || true; kill "${child:-0}" 2>/dev/null || true' TERM INT
 	while :; do
+		started_at="$(date +%s)"
 		"$command" &
 		child=$!
 		log "started $name (pid $child)"
 		wait_ready "$name" "$address" "$path"
+		if [ "$stopping" -eq 0 ] && kill -0 "$child" 2>/dev/null; then
+			watch_health "$name" "$address" "$path" "$child" &
+			watchdog=$!
+		else
+			watchdog=""
+		fi
 		set +e
 		wait "$child"
 		status=$?
+		if [ -n "$watchdog" ]; then
+			kill "$watchdog" 2>/dev/null || true
+			wait "$watchdog" 2>/dev/null || true
+			watchdog=""
+		fi
 		set -e
 		if [ "$stopping" -ne 0 ]; then
 			log "$name stopped"
 			return 0
 		fi
+		ran_for=$(( $(date +%s) - started_at ))
+		if [ "$status" -eq 0 ] && [ "$ran_for" -ge "$HEALTHY_UPTIME_SECONDS" ]; then
+			attempts=0
+			backoff=2
+			log "$name exited cleanly after ${ran_for}s; restarting immediately"
+			continue
+		fi
+		if [ "$ran_for" -ge "$HEALTHY_UPTIME_SECONDS" ]; then
+			attempts=0
+			backoff=2
+		fi
 		attempts=$((attempts + 1))
-		if [ "$attempts" -ge "$MAX_ATTEMPTS" ]; then
+		if [ "$MAX_ATTEMPTS" -gt 0 ] && [ "$attempts" -ge "$MAX_ATTEMPTS" ]; then
 			log "$name exited $attempts times (last status $status); leaving it stopped"
 			return 0
 		fi
-		log "$name exited with status $status; restarting in ${backoff}s"
+		log "$name exited with status $status after ${ran_for}s (attempt $attempts); restarting in ${backoff}s"
 		sleep "$backoff"
 		backoff=$((backoff * 2))
 		[ "$backoff" -le "$MAX_BACKOFF_SECONDS" ] || backoff=$MAX_BACKOFF_SECONDS
@@ -213,7 +298,7 @@ if [ "$(value_of AI_BRIDGE_AUTOSTART)" != "false" ] && [ -x "$BIN_DIR/ai-bridge"
 	ai_bridge_listen="$(value_of AI_BRIDGE_LISTEN_ADDR)"
 	ai_bridge_listen="${ai_bridge_listen:-127.0.0.1:$(service_port 1)}"
 	export AI_BRIDGE_LISTEN_ADDR="$ai_bridge_listen"
-	start_service ai-bridge "127.0.0.1:$(port_of "$ai_bridge_listen")" /ai-bridge run_ai_bridge
+	start_service ai-bridge "127.0.0.1:$(port_of "$ai_bridge_listen")" /healthz run_ai_bridge
 	export AI_BRIDGE_SERVICE_URL="${AI_BRIDGE_SERVICE_URL:-http://127.0.0.1:$(port_of "$ai_bridge_listen")}"
 fi
 
@@ -272,4 +357,5 @@ set -e
 
 log "gateway exited with status $status; stopping bundled services"
 kill $supervisors 2>/dev/null || true
+wait $supervisors 2>/dev/null || true
 exit "$status"

@@ -1,11 +1,18 @@
 package router
 
 import (
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -239,4 +246,174 @@ func TestRelayRoutingForwardsWhenAIBridgeHasAnotherUpstream(t *testing.T) {
 		require.Equal(t, http.StatusOK, response.StatusCode, path)
 		assert.JSONEq(t, `{"upstream":"`+path+`"}`, string(body), path)
 	}
+}
+
+func TestRelayProxyBridgesBriefLoopbackRestartWithout502(t *testing.T) {
+	// Reserve an ephemeral loopback port, close it, then start listening 80ms
+	// after the client sends a POST request with a JSON body.
+	probeListener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := probeListener.Addr().String()
+	require.NoError(t, probeListener.Close())
+
+	t.Setenv("PORT", "3000")
+	t.Setenv(envAIBridgeRelayEnabled, "true")
+	t.Setenv(envAIBridgeUpstreamBaseURL, "http://10.0.0.5:3000")
+	t.Setenv(envAIBridgeServiceURL, "http://"+addr)
+
+	engine := newBundledServiceEngine()
+	gateway := httptest.NewServer(engine)
+	t.Cleanup(gateway.Close)
+
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		time.Sleep(80 * time.Millisecond)
+		restartedListener, listenErr := net.Listen("tcp", addr)
+		if listenErr != nil {
+			return
+		}
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				payload, _ := io.ReadAll(request.Body)
+				writer.Header().Set("Content-Type", "application/json")
+				_, _ = writer.Write(payload)
+			}),
+		}
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			_ = srv.Close()
+		}()
+		_ = srv.Serve(restartedListener)
+	}()
+
+	response, err := http.Post(gateway.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-4o"}`))
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	assert.JSONEq(t, `{"model":"gpt-4o"}`, string(body))
+	<-serverDone
+}
+
+func TestEntrypointSupervisesRepeatedSelfRestartsAndUnhealthyProcess(t *testing.T) {
+	entrypointPath, err := filepath.Abs("../docker/entrypoint.sh")
+	require.NoError(t, err)
+	require.FileExists(t, entrypointPath)
+
+	tempDir := t.TempDir()
+	binDir := filepath.Join(tempDir, "bin")
+	dataDir := filepath.Join(tempDir, "data")
+	require.NoError(t, os.MkdirAll(binDir, 0o755))
+	require.NoError(t, os.MkdirAll(dataDir, 0o755))
+
+	// Stand-in HTTP health responder controlled by atomic toggle to simulate
+	// both healthy runs across >6 clean restarts and an unresponsive hang.
+	var healthy atomic.Bool
+	healthy.Store(true)
+	healthSrv := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/healthz" && healthy.Load() {
+			writer.WriteHeader(http.StatusOK)
+			_, _ = writer.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		// Simulate connection refused / failure by hijacking and closing immediately.
+		if hj, ok := writer.(http.Hijacker); ok {
+			conn, _, hijackErr := hj.Hijack()
+			if hijackErr == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		writer.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(healthSrv.Close)
+	_, portStr, err := net.SplitHostPort(healthSrv.Listener.Addr().String())
+	require.NoError(t, err)
+
+	runsFile := filepath.Join(tempDir, "runs.log")
+	hangFlag := filepath.Join(tempDir, "hang_mode")
+	aiBridgeScript := fmt.Sprintf(`#!/bin/sh
+echo run >> %q
+count=$(wc -l < %q | tr -d ' ')
+if [ -f %q ]; then
+  trap 'exit 0' TERM INT
+  while :; do sleep 1; done
+fi
+sleep 1
+exit 0
+`, runsFile, runsFile, hangFlag)
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "ai-bridge"), []byte(aiBridgeScript), 0o755))
+
+	gatewayReady := filepath.Join(tempDir, "gateway_done")
+	gatewayScript := fmt.Sprintf(`#!/bin/sh
+while [ ! -f %q ]; do
+  sleep 1
+done
+exit 0
+`, gatewayReady)
+	gatewayBin := filepath.Join(binDir, "new-api")
+	require.NoError(t, os.WriteFile(gatewayBin, []byte(gatewayScript), 0o755))
+
+	cmd := exec.Command("/bin/sh", entrypointPath)
+	cmd.Env = append(os.Environ(),
+		"SERVICES_BIN_DIR="+binDir,
+		"GATEWAY_BIN="+gatewayBin,
+		"SERVICES_DATA_DIR="+dataDir,
+		"AI_BRIDGE_LISTEN_ADDR=127.0.0.1:"+portStr,
+		"INVITATIONS_AUTOSTART=false",
+		"CONNECT_AUTOSTART=false",
+		"SERVICES_READY_TIMEOUT_SECONDS=2",
+		"SERVICES_HEALTHY_UPTIME_SECONDS=1",
+		"SERVICES_HEALTHCHECK_INTERVAL_SECONDS=1",
+		"SERVICES_HEALTHCHECK_FAILURES=2",
+		"SESSION_SECRET=test-session-secret",
+	)
+	output, err := os.Create(filepath.Join(tempDir, "entrypoint.out"))
+	require.NoError(t, err)
+	defer output.Close()
+	cmd.Stdout = output
+	cmd.Stderr = output
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = os.WriteFile(gatewayReady, []byte("1"), 0o644)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	// 1. Verify ai-bridge survives > 6 clean self-restarts (previously died at 5).
+	require.Eventually(t, func() bool {
+		content, readErr := os.ReadFile(runsFile)
+		if readErr != nil {
+			return false
+		}
+		lines := strings.Split(strings.TrimSpace(string(content)), "\n")
+		return len(lines) >= 7
+	}, 15*time.Second, 200*time.Millisecond, "ai-bridge must keep restarting past 5 clean exits")
+
+	// 2. Switch child into hang mode and fail /healthz; verify watchdog restarts it.
+	require.NoError(t, os.WriteFile(hangFlag, []byte("1"), 0o644))
+	var baselineRuns int
+	require.Eventually(t, func() bool {
+		content, readErr := os.ReadFile(runsFile)
+		if readErr != nil {
+			return false
+		}
+		baselineRuns = len(strings.Split(strings.TrimSpace(string(content)), "\n"))
+		return baselineRuns >= 8
+	}, 5*time.Second, 200*time.Millisecond)
+
+	healthy.Store(false)
+	require.Eventually(t, func() bool {
+		content, readErr := os.ReadFile(runsFile)
+		if readErr != nil {
+			return false
+		}
+		currentRuns := len(strings.Split(strings.TrimSpace(string(content)), "\n"))
+		return currentRuns > baselineRuns
+	}, 10*time.Second, 200*time.Millisecond, "health watchdog must terminate and restart unresponsive ai-bridge")
+
+	require.NoError(t, os.WriteFile(gatewayReady, []byte("1"), 0o644))
+	require.NoError(t, cmd.Wait())
 }

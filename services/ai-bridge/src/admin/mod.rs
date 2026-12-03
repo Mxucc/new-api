@@ -194,6 +194,7 @@ struct AccessTokenClaims {
 
 pub(crate) fn mount_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     router
+        .route("/healthz", get(healthz))
         .route(ADMIN_ROOT, get(index))
         .route("/ai-bridge/", get(index))
         .route("/ai-bridge/admin.css", get(stylesheet))
@@ -311,6 +312,10 @@ async fn clear_cooldown(
         )
             .into_response(),
     )
+}
+
+async fn healthz() -> Response {
+    hardened(Json(json!({ "status": "ok" })).into_response())
 }
 
 async fn index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

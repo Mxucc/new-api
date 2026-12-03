@@ -694,12 +694,19 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 		}
 	} else {
 		group := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
+		userGroup := common.GetContextKeyString(c, appconstant.ContextKeyUserGroup)
 		if group == "auto" {
-			if !slices.Contains(service.GetRequestAutoGroups(c, common.GetContextKeyString(c, appconstant.ContextKeyUserGroup)), s.lockedGroup) {
+			if !slices.Contains(service.GetRequestAutoGroups(c, userGroup), s.lockedGroup) {
 				return types.NewErrorWithStatusCode(errors.New("the connection group is no longer allowed"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 			}
 			group = s.lockedGroup
 			common.SetContextKey(c, appconstant.ContextKeyAutoGroup, group)
+		} else if actualRatio, maxRatio, allowed := service.TokenContextAllowsGroupRatio(c, userGroup, group); !allowed {
+			return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgAuthTokenGroupRatioExceeded, map[string]any{
+				"Group":    group,
+				"Ratio":    service.FormatGroupRatio(actualRatio),
+				"MaxRatio": service.FormatGroupRatio(maxRatio),
+			})), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 		}
 		if !appmodel.IsChannelEnabledForGroupModel(group, model, s.lockedChannelID) {
 			return types.NewErrorWithStatusCode(errors.New("the connection channel is no longer allowed for this group and model"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())

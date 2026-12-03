@@ -21,6 +21,8 @@ const (
 	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
 	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
 	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
+	ContextKeyTokenRatioLimitEnabled ContextKey = "token_ratio_limit_enabled"
+	ContextKeyTokenMaxGroupRatio     ContextKey = "token_max_group_ratio"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"
@@ -51,6 +53,7 @@ const (
 	ContextKeyAutoGroup           ContextKey = "auto_group"
 	ContextKeyAutoGroupIndex      ContextKey = "auto_group_index"
 	ContextKeyAutoGroupRetryIndex ContextKey = "auto_group_retry_index"
+	ContextKeyAutoOrderedGroups   ContextKey = "auto_ordered_groups"
 
 	/* user related keys */
 	ContextKeyUserId      ContextKey = "id"

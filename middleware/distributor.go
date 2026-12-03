@@ -93,6 +93,18 @@ func Distribute() func(c *gin.Context) {
 							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 							return
 						}
+						accountGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						if accountGroup == "" {
+							accountGroup = usingGroup
+						}
+						if actualRatio, maxRatio, allowed := service.TokenContextAllowsGroupRatio(c, accountGroup, playgroundRequest.Group); !allowed {
+							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupRatioExceeded, map[string]any{
+								"Group":    playgroundRequest.Group,
+								"Ratio":    service.FormatGroupRatio(actualRatio),
+								"MaxRatio": service.FormatGroupRatio(maxRatio),
+							}), types.ErrorCodeAccessDenied)
+							return
+						}
 						common.SetContextKey(c, constant.ContextKeyUsingGroup, playgroundRequest.Group)
 					}
 				}

@@ -8559,5 +8559,19 @@
     "Raw Upstream Payload / SSE Stream": "Raw Upstream Payload / SSE Stream",
     "Final Bridged Response Summary": "Final Bridged Response Summary",
     "Sanitized Request Headers": "Sanitized Request Headers"
-  }
+  },
+  "Multiplier limit": "Giới hạn hệ số",
+  "Max group multiplier": "Hệ số nhóm tối đa",
+  "Optionally cap the maximum group multiplier this API key can use.": "Tùy chọn giới hạn hệ số nhóm tối đa mà khóa API này có thể sử dụng.",
+  "e.g. 1": "VD: 1",
+  "Multiplier limit must be between 0 and {{max}}": "Giới hạn hệ số phải nằm trong khoảng từ 0 đến {{max}}",
+  "Enter the maximum group multiplier allowed for this API key.": "Nhập hệ số nhóm tối đa được phép cho khóa API này.",
+  "All {{total}} candidate Auto groups exceed {{max}}x; requests with this API key will be paused.": "Tất cả {{total}} nhóm Auto ứng viên đều vượt quá {{max}}x; yêu cầu bằng khóa API này sẽ tạm dừng.",
+  "Auto will only dispatch to {{eligible}} of {{total}} candidate groups within {{max}}x.": "Auto sẽ chỉ điều phối tới {{eligible}}/{{total}} nhóm ứng viên trong giới hạn {{max}}x.",
+  "Auto will only dispatch to groups with a multiplier of {{max}}x or lower.": "Auto sẽ chỉ điều phối tới các nhóm có hệ số từ {{max}}x trở xuống.",
+  "Current group multiplier ({{ratio}}x) exceeds {{max}}x; requests with this API key will be paused.": "Hệ số nhóm hiện tại ({{ratio}}x) vượt quá {{max}}x; yêu cầu bằng khóa API này sẽ tạm dừng.",
+  "Requests are paused automatically when the group multiplier exceeds {{max}}x.": "Các yêu cầu sẽ tự động tạm dừng khi hệ số nhóm vượt quá {{max}}x.",
+  "{{group}} — Paused: group multiplier ({{ratio}}x) exceeds limit ({{max}}x)": "{{group}} — Đã tạm dừng: hệ số nhóm ({{ratio}}x) vượt quá giới hạn ({{max}}x)",
+  "{{group}} (multiplier limit: ≤{{max}}x)": "{{group}} (giới hạn hệ số: ≤{{max}}x)",
+  "Automatically selects available groups up to {{max}}x with circuit breaker mechanism": "Tự động chọn nhóm khả dụng tối đa {{max}}x kèm cơ chế ngắt mạch"
 }

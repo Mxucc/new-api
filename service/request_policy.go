@@ -40,17 +40,18 @@ type PolicyEvent struct {
 // read the decision flow in the log details. Channel selection and the retry
 // decision stay in the relay flows; this state only records them.
 type RequestPolicyState struct {
-	FinalLogged       bool
-	StartedAt         time.Time
-	Attempts          int
-	SelectedGroup     string
-	SessionMode       string
-	SessionModeSource string
-	RuleName          string
-	Successful        bool
-	OutcomeRecorded   bool
-	mu                sync.Mutex
-	events            []PolicyEvent
+	FinalLogged                 bool
+	StartedAt                   time.Time
+	Attempts                    int
+	SelectedGroup               string
+	SessionMode                 string
+	SessionModeSource           string
+	RuleName                    string
+	Successful                  bool
+	OutcomeRecorded             bool
+	LastAttemptForceGroupSwitch bool
+	mu                          sync.Mutex
+	events                      []PolicyEvent
 }
 
 func RequestPolicy(c *gin.Context) *RequestPolicyState {
@@ -91,6 +92,7 @@ func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) 
 	s.Attempts++
 	s.Successful = false
 	s.OutcomeRecorded = false
+	s.LastAttemptForceGroupSwitch = false
 	s.SelectedGroup = group
 	s.AddEvent(PolicyEvent{ChannelID: channel.Id, Decision: PolicyDecision{Action: "attempt", Reason: "channel_selected", Source: "routing"}})
 }
@@ -145,6 +147,8 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 		}
 	}
 	state.AddEvent(event)
+	state.LastAttemptForceGroupSwitch = source != "local" && isSevereGroupFailure(err)
+	RecordAutoGroupFailure(state.SelectedGroup, c.GetString("original_model"), err)
 }
 
 func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) {
@@ -154,6 +158,13 @@ func MarkRequestPolicySuccess(c *gin.Context, stream *relaycommon.StreamStatus) 
 	}
 	state.OutcomeRecorded = true
 	state.Successful = stream == nil || stream.IsNormalEnd() && !stream.HasErrors() && (stream.ResponseOutcome() == "" || stream.ResponseOutcome() == "completed")
+	if state.Successful {
+		modelName := ""
+		if c != nil {
+			modelName = c.GetString("original_model")
+		}
+		RecordAutoGroupSuccess(state.SelectedGroup, modelName)
+	}
 	decision := PolicyDecision{Action: "success", Reason: "request_completed", Source: "upstream"}
 	if !state.Successful {
 		decision = PolicyDecision{Action: "stop", Reason: "stream_not_successful", Source: "system"}

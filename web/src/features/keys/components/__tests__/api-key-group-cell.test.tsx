@@ -44,7 +44,10 @@ await i18n.use(initReactI18next).init({
 function CellHarness(props: {
   group: string
   ratio?: number | string
+  inheritedRatio?: number
   crossGroupRetry?: boolean
+  ratioLimitEnabled?: boolean
+  maxGroupRatio?: number
   shouldReduceMotion?: boolean
 }) {
   return (
@@ -53,7 +56,10 @@ function CellHarness(props: {
         <ApiKeyGroupCell
           group={props.group}
           ratio={props.ratio}
+          inheritedRatio={props.inheritedRatio}
           crossGroupRetry={props.crossGroupRetry ?? false}
+          ratioLimitEnabled={props.ratioLimitEnabled}
+          maxGroupRatio={props.maxGroupRatio}
           shouldReduceMotion={props.shouldReduceMotion ?? false}
         />
       </TooltipProvider>
@@ -156,5 +162,24 @@ describe('API key group table cell', () => {
     expect(screen.getByText('vip')).toBeInTheDocument()
     expect(screen.queryByText('Auto')).not.toBeInTheDocument()
     expect(screen.queryByText('自动')).not.toBeInTheDocument()
+  })
+
+  test('renders multiplier limit badge for auto and highlights paused state when fixed group exceeds limit', () => {
+    const { rerender } = render(
+      <CellHarness
+        group='auto'
+        ratio='Auto'
+        ratioLimitEnabled
+        maxGroupRatio={1.25}
+      />
+    )
+    const autoCap = screen.getByText('≤1.25x').parentElement
+    expect(autoCap).toHaveClass('text-info', 'tabular-nums')
+
+    rerender(
+      <CellHarness group='vip' ratio={2} ratioLimitEnabled maxGroupRatio={1} />
+    )
+    const pausedCap = screen.getByText('≤1x').parentElement
+    expect(pausedCap).toHaveClass('text-warning', 'tabular-nums')
   })
 })

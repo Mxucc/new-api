@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -116,13 +118,52 @@ func (p *RetryParam) ResetRetryNextTry() {
 //
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
+const maxAutoTotalAttempts = 6
+
+func resolveOrderedRequestAutoGroups(c *gin.Context, userGroup, modelName string) []string {
+	if c != nil {
+		if cached, ok := common.GetContextKeyType[[]string](c, constant.ContextKeyAutoOrderedGroups); ok && len(cached) > 0 {
+			return cached
+		}
+	}
+	groups := GetRequestAutoGroups(c, userGroup)
+	if len(groups) == 0 {
+		return nil
+	}
+	ordered := OrderAutoGroupsByHealth(groups, modelName)
+	if c != nil {
+		common.SetContextKey(c, constant.ContextKeyAutoOrderedGroups, ordered)
+	}
+	return ordered
+}
+
+func usedChannelIDsFromContext(c *gin.Context) []int {
+	if c == nil {
+		return nil
+	}
+	raw := c.GetStringSlice("use_channel")
+	if len(raw) == 0 {
+		return nil
+	}
+	ids := make([]int, 0, len(raw))
+	for _, item := range raw {
+		if id, err := strconv.Atoi(item); err == nil && id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {
+		if param.Ctx != nil && param.Ctx.Request != nil && param.Ctx.Request.Context().Err() != nil {
+			return nil, param.TokenGroup, param.Ctx.Request.Context().Err()
+		}
 		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
-		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
+		autoGroups := resolveOrderedRequestAutoGroups(param.Ctx, userGroup, param.ModelName)
 		if len(autoGroups) == 0 {
 			return nil, param.TokenGroup, errors.New("auto groups is not enabled")
 		}
@@ -136,6 +177,36 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			if idx, ok := lastGroupIndex.(int); ok {
 				startGroupIndex = idx
 			}
+		}
+
+		usedIDs := usedChannelIDsFromContext(param.Ctx)
+		attemptFilters := filters
+		if crossGroupRetry && len(usedIDs) > 0 {
+			attemptFilters = append(slices.Clone(filters), dto.ChannelFilter{
+				Kind:               dto.FilterExcludeChannels,
+				ExcludedChannelIDs: usedIDs,
+			})
+			policy := RequestPolicy(param.Ctx)
+			failedGroup := policy.SelectedGroup
+			if failedGroup == "" {
+				failedGroup = common.GetContextKeyString(param.Ctx, constant.ContextKeyAutoGroup)
+			}
+			if policy.LastAttemptForceGroupSwitch &&
+				startGroupIndex >= 0 && startGroupIndex+1 < len(autoGroups) &&
+				autoGroups[startGroupIndex] == failedGroup {
+				policy.LastAttemptForceGroupSwitch = false
+				startGroupIndex++
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, startGroupIndex)
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
+				param.SetRetry(0)
+				affinityRetryOffset = 0
+				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+			}
+		}
+
+		perGroupMaxRetries := min(common.RetryTimes, 1)
+		if len(autoGroups) == 1 {
+			perGroupMaxRetries = min(common.RetryTimes, maxAutoTotalAttempts-1)
 		}
 
 		// A later group can still serve the model after an earlier lookup fails.
@@ -156,7 +227,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
-				filters,
+				attemptFilters,
 			)
 			if groupErr != nil {
 				lookupErr = groupErr
@@ -180,18 +251,24 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 
 			// Prepare state for next retry
 			// 为下一次重试准备状态
-			if crossGroupRetry && groupRetry >= common.RetryTimes {
-				// Current group has exhausted all retries, prepare to switch to next group
-				// This request still uses current group, but next retry will use next group
-				// 当前分组已用完所有重试次数，准备切换到下一个分组
-				// 本次请求仍使用当前分组，但下次重试将使用下一个分组
-				logger.LogDebug(param.Ctx, "Current group %s retries exhausted (groupRetry=%d >= RetryTimes=%d), preparing switch to next group for next retry", autoGroup, groupRetry, common.RetryTimes)
-				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
-				// Reset retry counter so outer loop can continue for next group
-				// 重置重试计数器，以便外层循环可以为下一个分组继续
-				param.SetRetry(0)
-				param.ResetRetryNextTry()
-				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+			if crossGroupRetry {
+				totalBudgetReached := len(usedIDs) > 0 && len(usedIDs)+1 >= maxAutoTotalAttempts
+				if totalBudgetReached {
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, len(autoGroups))
+					param.SetRetry(common.RetryTimes)
+				} else if groupRetry >= perGroupMaxRetries {
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
+					if i+1 < len(autoGroups) {
+						logger.LogDebug(param.Ctx, "Current group %s retries exhausted (groupRetry=%d >= perGroupMaxRetries=%d), preparing switch to next group for next retry", autoGroup, groupRetry, perGroupMaxRetries)
+						param.SetRetry(0)
+						param.ResetRetryNextTry()
+						param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+					} else {
+						param.SetRetry(common.RetryTimes)
+					}
+				} else {
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+				}
 			} else {
 				// Stay in current group, save current state
 				// 保持在当前分组，保存当前状态
@@ -324,6 +401,24 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
+		if retry.TokenGroup == "auto" {
+			if maxRatio, enabled := GetTokenRatioLimitFromContext(c); enabled {
+				userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+				actualRatio := GetUserGroupRatio(userGroup, "auto")
+				if GroupRatioExceedsLimit(actualRatio, maxRatio) {
+					return nil, "", &ChannelSelectError{
+						StatusCode: http.StatusForbidden,
+						Code:       types.ErrorCodeAccessDenied,
+						MessageID:  i18n.MsgAuthTokenGroupRatioExceeded,
+						Params: map[string]any{
+							"Group":    "auto",
+							"Ratio":    FormatGroupRatio(actualRatio),
+							"MaxRatio": FormatGroupRatio(maxRatio),
+						},
+					}
+				}
+			}
+		}
 		return channel, "", nil
 	}
 
@@ -341,7 +436,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if affinitySatisfied {
 				if usingGroup == "auto" {
 					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					for _, g := range GetRequestAutoGroups(c, userGroup) {
+					for _, g := range resolveOrderedRequestAutoGroups(c, userGroup, modelName) {
 						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
 							selectGroup = g
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
@@ -368,6 +463,19 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	}
 
 	if channel == nil {
+		if usingGroup == "auto" {
+			userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+			if maxRatio, enabled := GetTokenRatioLimitFromContext(c); enabled &&
+				len(GetRequestAutoGroups(c, userGroup)) == 0 &&
+				HasUnfilteredRequestAutoGroups(c, userGroup) {
+				return nil, "", &ChannelSelectError{
+					StatusCode: http.StatusForbidden,
+					Code:       types.ErrorCodeAccessDenied,
+					MessageID:  i18n.MsgAuthTokenAutoGroupRatioExceeded,
+					Params:     map[string]any{"MaxRatio": FormatGroupRatio(maxRatio)},
+				}
+			}
+		}
 		var err error
 		var configured bool
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)

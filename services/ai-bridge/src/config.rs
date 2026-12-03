@@ -102,6 +102,8 @@ pub const DEFAULT_CYBER_POLICY_CONFIRMATION_RULES_FILE: &str = "cyber_policy_rul
 pub const DEFAULT_UPSTREAM_429_MAX_RETRIES: usize = 3;
 pub const DEFAULT_UPSTREAM_502_MAX_RETRIES: usize = 3;
 pub const DEFAULT_AUTO_RESTART_INTERVAL_SECS: u64 = 0;
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_FORENSIC_RETENTION_DAYS: u64 = 7;
 const CYBER_POLICY_CONFIRMATION_RULES_FILE_ENV: &str =
     "AI_BRIDGE_CYBER_POLICY_CONFIRMATION_RULES_FILE";
 pub(crate) const ADMIN_CONFIG_FILE_ENV: &str = "AI_BRIDGE_ADMIN_CONFIG_FILE";
@@ -157,6 +159,7 @@ pub struct Config {
     pub external_auth_cookie_secure: bool,
     pub config_reload_interval: Option<Duration>,
     pub auto_restart_interval: Option<Duration>,
+    pub shutdown_drain_timeout: Option<Duration>,
     pub request_timeout: Option<Duration>,
     pub connect_timeout: Duration,
     pub heartbeat_interval: Duration,
@@ -199,6 +202,7 @@ pub struct Config {
     pub forensic_max_body_bytes: usize,
     pub forensic_max_records_per_minute: usize,
     pub forensic_include_api_key: bool,
+    pub forensic_retention: Option<Duration>,
     pub internal_header_prefix: String,
     pub image_response_mode: ImageResponseMode,
     pub debug_output: bool,
@@ -316,6 +320,7 @@ impl Config {
         };
 
         let auto_restart_interval = auto_restart_interval_from_source(&source)?;
+        let shutdown_drain_timeout = shutdown_drain_timeout_from_source(&source)?;
 
         let request_timeout_secs = source.parse("AI_BRIDGE_REQUEST_TIMEOUT_SECS", 900_u64)?;
         let request_timeout = if request_timeout_secs == 0 {
@@ -405,6 +410,7 @@ impl Config {
         let forensic_max_records_per_minute =
             source.parse("AI_BRIDGE_FORENSIC_MAX_RECORDS_PER_MINUTE", 120_usize)?;
         let forensic_include_api_key = source.bool("AI_BRIDGE_FORENSIC_INCLUDE_API_KEY", false)?;
+        let forensic_retention = forensic_retention_from_source(&source)?;
         let internal_header_prefix =
             source.value_or("AI_BRIDGE_INTERNAL_HEADER_PREFIX", "x-ai-bridge-");
         let debug_output = source.bool("AI_BRIDGE_DEBUG_OUTPUT", false)?;
@@ -552,6 +558,7 @@ impl Config {
             external_auth_cookie_secure,
             config_reload_interval,
             auto_restart_interval,
+            shutdown_drain_timeout,
             request_timeout,
             connect_timeout,
             heartbeat_interval,
@@ -588,6 +595,7 @@ impl Config {
             forensic_max_body_bytes,
             forensic_max_records_per_minute,
             forensic_include_api_key,
+            forensic_retention,
             internal_header_prefix,
             image_response_mode,
             debug_output,
@@ -772,6 +780,32 @@ fn auto_restart_interval_from_source(source: &EnvConfigSource) -> Result<Option<
     })
 }
 
+fn shutdown_drain_timeout_from_source(source: &EnvConfigSource) -> Result<Option<Duration>> {
+    let timeout_secs = source.parse(
+        "AI_BRIDGE_SHUTDOWN_DRAIN_TIMEOUT_SECS",
+        DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+    )?;
+
+    Ok(if timeout_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(timeout_secs))
+    })
+}
+
+fn forensic_retention_from_source(source: &EnvConfigSource) -> Result<Option<Duration>> {
+    let days = source.parse(
+        "AI_BRIDGE_FORENSIC_RETENTION_DAYS",
+        DEFAULT_FORENSIC_RETENTION_DAYS,
+    )?;
+
+    Ok(if days == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(days.saturating_mul(86_400)))
+    })
+}
+
 fn parse_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
@@ -931,6 +965,36 @@ mod tests {
             auto_restart_interval_from_source(&source).unwrap(),
             Some(Duration::from_secs(86_400))
         );
+    }
+
+    #[test]
+    fn shutdown_drain_timeout_defaults_to_bounded_and_zero_disables() {
+        let mut source = EnvConfigSource::default();
+        assert_eq!(
+            shutdown_drain_timeout_from_source(&source).unwrap(),
+            Some(Duration::from_secs(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS))
+        );
+
+        source.dotenv_values.insert(
+            "AI_BRIDGE_SHUTDOWN_DRAIN_TIMEOUT_SECS".to_owned(),
+            "0".to_owned(),
+        );
+        assert_eq!(shutdown_drain_timeout_from_source(&source).unwrap(), None);
+    }
+
+    #[test]
+    fn forensic_retention_defaults_to_seven_days_and_zero_disables() {
+        let mut source = EnvConfigSource::default();
+        assert_eq!(
+            forensic_retention_from_source(&source).unwrap(),
+            Some(Duration::from_secs(7 * 86_400))
+        );
+
+        source.dotenv_values.insert(
+            "AI_BRIDGE_FORENSIC_RETENTION_DAYS".to_owned(),
+            "0".to_owned(),
+        );
+        assert_eq!(forensic_retention_from_source(&source).unwrap(), None);
     }
 
     #[test]

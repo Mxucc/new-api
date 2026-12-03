@@ -57,6 +57,28 @@ type migrationDecimalV3 struct {
 	Price float64 `gorm:"type:decimal(12,6);not null;default:1.25"`
 }
 
+type preRatioLimitToken struct {
+	Id                  int    `gorm:"primaryKey"`
+	UserId              int    `gorm:"index"`
+	Key                 string `gorm:"type:varchar(128);uniqueIndex"`
+	Status              int    `gorm:"default:1"`
+	Name                string `gorm:"index"`
+	CreatedTime         int64  `gorm:"bigint"`
+	AccessedTime        int64  `gorm:"bigint"`
+	ExpiredTime         int64  `gorm:"bigint;default:-1"`
+	RemainQuota         int    `gorm:"default:0"`
+	UnlimitedQuota      bool
+	ModelLimitsEnabled  bool
+	ModelLimits         string  `gorm:"type:text"`
+	AllowIps            *string `gorm:"default:''"`
+	UsedQuota           int     `gorm:"default:0"`
+	Group               string  `gorm:"default:''"`
+	CrossGroupRetry     bool
+	AutoGroups          string         `gorm:"type:text"`
+	DeletedAt           gorm.DeletedAt `gorm:"index"`
+	AllowUserQuotaQuery bool
+}
+
 func TestMigrationSchemaStability(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -215,6 +237,81 @@ func TestMigrationSchemaStability(t *testing.T) {
 					assert.Equal(t, []float64{12.345678, 1.25}, prices)
 				})
 			}
+
+			t.Run("token_ratio_limit_upgrade_and_idempotency", func(t *testing.T) {
+				const freshTable = "migration_tokens_fresh_test"
+				const upgradeTable = "migration_tokens_upgrade_test"
+				t.Cleanup(func() {
+					_ = db.Migrator().DropTable(freshTable)
+					_ = db.Migrator().DropTable(upgradeTable)
+				})
+
+				// 1. Fresh table migration + idempotency check
+				require.NoError(t, db.Table(freshTable).AutoMigrate(&Token{}))
+				recorder.reset()
+				require.NoError(t, db.Table(freshTable).AutoMigrate(&Token{}))
+				assert.Empty(t, recorder.schemaMutations())
+
+				// 2. Upgrade from pre-ratio-limit released schema + idempotency check
+				require.NoError(t, db.Table(upgradeTable).AutoMigrate(&preRatioLimitToken{}))
+				emptyIPs := ""
+				legacy := preRatioLimitToken{
+					Id:                  1,
+					UserId:              42,
+					Key:                 "legacy-upgrade-token-key",
+					Status:              common.TokenStatusEnabled,
+					Name:                "legacy-upgrade",
+					CreatedTime:         1000,
+					AccessedTime:        1000,
+					ExpiredTime:         -1,
+					RemainQuota:         500,
+					UnlimitedQuota:      true,
+					AllowIps:            &emptyIPs,
+					Group:               "auto",
+					CrossGroupRetry:     true,
+					AutoGroups:          `["default","vip"]`,
+					AllowUserQuotaQuery: true,
+				}
+				require.NoError(t, db.Table(upgradeTable).Create(&legacy).Error)
+
+				require.NoError(t, db.Table(upgradeTable).AutoMigrate(&Token{}))
+				recorder.reset()
+				require.NoError(t, db.Table(upgradeTable).AutoMigrate(&Token{}))
+				assert.Empty(t, recorder.schemaMutations())
+
+				var upgraded Token
+				require.NoError(t, db.Table(upgradeTable).First(&upgraded, 1).Error)
+				assert.Equal(t, "legacy-upgrade-token-key", upgraded.Key)
+				assert.Equal(t, `["default","vip"]`, upgraded.AutoGroups)
+				assert.False(t, upgraded.RatioLimitEnabled)
+				assert.Zero(t, upgraded.MaxGroupRatio)
+
+				withLimit := Token{
+					Id:                2,
+					UserId:            42,
+					Key:               "upgraded-capped-token-key",
+					Status:            common.TokenStatusEnabled,
+					Name:              "capped",
+					ExpiredTime:       -1,
+					UnlimitedQuota:    true,
+					Group:             "auto",
+					RatioLimitEnabled: true,
+					MaxGroupRatio:     1.25,
+				}
+				require.NoError(t, db.Table(upgradeTable).Create(&withLimit).Error)
+				var loaded Token
+				require.NoError(t, db.Table(upgradeTable).First(&loaded, 2).Error)
+				assert.True(t, loaded.RatioLimitEnabled)
+				assert.InDelta(t, 1.25, loaded.MaxGroupRatio, 1e-6)
+
+				duplicateKey := Token{
+					Id:     3,
+					UserId: 42,
+					Key:    "legacy-upgrade-token-key",
+					Name:   "duplicate",
+				}
+				assert.Error(t, db.Table(upgradeTable).Create(&duplicateKey).Error, "unique index on key must be preserved")
+			})
 		})
 	}
 }

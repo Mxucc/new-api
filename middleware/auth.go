@@ -653,6 +653,17 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
+		if token.RatioLimitEnabled && userGroup != "auto" {
+			actualRatio := service.GetUserGroupRatio(userCache.Group, userGroup)
+			if service.GroupRatioExceedsLimit(actualRatio, token.MaxGroupRatio) {
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupRatioExceeded, map[string]any{
+					"Group":    userGroup,
+					"Ratio":    service.FormatGroupRatio(actualRatio),
+					"MaxRatio": service.FormatGroupRatio(token.MaxGroupRatio),
+				}), types.ErrorCodeAccessDenied)
+				return
+			}
+		}
 		c.Next()
 	}
 }
@@ -701,6 +712,10 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenGroup, token.Group)
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
+	common.SetContextKey(c, constant.ContextKeyTokenRatioLimitEnabled, token.RatioLimitEnabled)
+	if token.RatioLimitEnabled {
+		common.SetContextKey(c, constant.ContextKeyTokenMaxGroupRatio, token.MaxGroupRatio)
+	}
 	if token.AutoGroups != "" {
 		autoGroups, err := token.GetAutoGroups()
 		if err != nil {

@@ -1,6 +1,8 @@
 package router
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -9,6 +11,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 
@@ -139,17 +143,80 @@ func parseServiceURL(raw string) (*url.URL, error) {
 	return target, nil
 }
 
+// loopbackDialRetryDelays bridges brief listener restarts of bundled services
+// (such as ai-bridge scheduled self-restarts) before any request body bytes are
+// consumed.
+var loopbackDialRetryDelays = []time.Duration{
+	25 * time.Millisecond,
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+	200 * time.Millisecond,
+	350 * time.Millisecond,
+}
+
 func newServiceProxy(service string, target *url.URL) *httputil.ReverseProxy {
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = newServiceProxyTransport(isLoopbackHost(target.Hostname()))
 	// Stream SSE, image, and video responses without buffering them.
 	proxy.FlushInterval = -1
 	proxy.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
+		if request.Context().Err() != nil && errors.Is(err, context.Canceled) {
+			writer.WriteHeader(499)
+			return
+		}
 		common.SysError(common.LogText("%s service at %s is unreachable: %v", service, target, err))
 		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		writer.WriteHeader(http.StatusBadGateway)
 		_, _ = writer.Write([]byte(service + " service is unavailable"))
 	}
 	return proxy
+}
+
+func newServiceProxyTransport(retryLoopback bool) *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var transport *http.Transport
+	if ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = 512
+	transport.MaxIdleConnsPerHost = 256
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err == nil || !retryLoopback || !errors.Is(err, syscall.ECONNREFUSED) {
+			return conn, err
+		}
+		for _, delay := range loopbackDialRetryDelays {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			conn, err = dialer.DialContext(ctx, network, addr)
+			if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
+				return conn, err
+			}
+		}
+		return nil, err
+	}
+	return transport
+}
+
+func isLoopbackHost(rawHost string) bool {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawHost)), ".")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func prefixMatcher(prefixes []string) func(string) bool {
@@ -185,12 +252,7 @@ func relayLoopsBackIntoGateway() (string, bool) {
 	if err != nil || upstream.Host == "" || upstream.Port() != gatewayPort() {
 		return raw, false
 	}
-	host := strings.TrimSuffix(strings.ToLower(upstream.Hostname()), ".")
-	if host == "localhost" {
-		return raw, true
-	}
-	ip := net.ParseIP(host)
-	return raw, ip != nil && ip.IsLoopback()
+	return raw, isLoopbackHost(upstream.Hostname())
 }
 
 // gatewayPort is the port this gateway serves on, resolved the same way main.go

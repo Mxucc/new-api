@@ -52,6 +52,8 @@ const baseApiKey: ApiKey = {
   model_limits: '',
   allow_ips: '',
   allow_user_quota_query: false,
+  ratio_limit_enabled: false,
+  max_group_ratio: 0,
 }
 
 describe('API key Auto group form mapping', () => {
@@ -208,4 +210,55 @@ describe('API key user quota query form mapping', () => {
       )
     }
   )
+})
+
+describe('API key multiplier limit form mapping', () => {
+  test('defaults multiplier limit to disabled and serializes max_group_ratio as 0 when off', () => {
+    const defaults = getApiKeyFormDefaultValues(true)
+    expect(defaults.ratio_limit_enabled).toBe(false)
+    expect(defaults.max_group_ratio).toBe(1)
+    expect(transformFormDataToPayload(defaults)).toMatchObject({
+      ratio_limit_enabled: false,
+      max_group_ratio: 0,
+    })
+  })
+
+  test('serializes normalized max_group_ratio when enabled and validates bounds', () => {
+    const valid = {
+      ...getApiKeyFormDefaultValues(true),
+      name: 'capped-key',
+      ratio_limit_enabled: true,
+      max_group_ratio: 1.2345678,
+    }
+    expect(getApiKeyFormSchema(t).safeParse(valid).success).toBe(true)
+    expect(transformFormDataToPayload(valid)).toMatchObject({
+      ratio_limit_enabled: true,
+      max_group_ratio: 1.234568,
+    })
+
+    for (const badRatio of [undefined, -0.1, 1_000_001]) {
+      const invalid = getApiKeyFormSchema(t).safeParse({
+        ...valid,
+        max_group_ratio: badRatio,
+      })
+      expect(invalid.success).toBe(false)
+      if (!invalid.success) {
+        expect(invalid.error.issues[0]?.path).toEqual(['max_group_ratio'])
+      }
+    }
+  })
+
+  test('preserves 0x free-tier multiplier limit when editing an enabled key', () => {
+    const defaults = transformApiKeyToFormDefaults({
+      ...baseApiKey,
+      ratio_limit_enabled: true,
+      max_group_ratio: 0,
+    })
+    expect(defaults.ratio_limit_enabled).toBe(true)
+    expect(defaults.max_group_ratio).toBe(0)
+    expect(transformFormDataToPayload(defaults)).toMatchObject({
+      ratio_limit_enabled: true,
+      max_group_ratio: 0,
+    })
+  })
 })

@@ -268,7 +268,10 @@ impl AppState {
         ctx
     }
 
-    pub(crate) fn try_or_force_acquire_permit(&self, ctx: &ProxyRequest) -> Option<RateLimitPermit> {
+    pub(crate) fn try_or_force_acquire_permit(
+        &self,
+        ctx: &ProxyRequest,
+    ) -> Option<RateLimitPermit> {
         if ctx.whitelist_cache.api_key_is_whitelisted(&ctx.api_key) {
             Some(self.rate_limiter.force_acquire(ctx.api_key.identity()))
         } else {

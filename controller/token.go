@@ -36,7 +36,10 @@ type tokenRequest struct {
 	model.Token
 	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
 	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
-	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
+	AllowUserQuotaQuery *bool    `json:"allow_user_quota_query"`
+	CrossGroupRetry     *bool    `json:"cross_group_retry"`
+	RatioLimitEnabled   *bool    `json:"ratio_limit_enabled"`
+	MaxGroupRatio       *float64 `json:"max_group_ratio"`
 }
 
 type tokenResponse struct {
@@ -87,6 +90,42 @@ func getTokenRequestUserGroup(c *gin.Context) (string, error) {
 		return userGroup, nil
 	}
 	return model.GetUserGroup(c.GetInt("id"), false)
+}
+
+func applyTokenRatioLimit(c *gin.Context, target *model.Token, enabled *bool, maxRatio *float64, isCreate bool) bool {
+	if !isCreate && enabled == nil && maxRatio == nil {
+		return true
+	}
+	limitEnabled := target.RatioLimitEnabled
+	if isCreate {
+		limitEnabled = false
+	}
+	if enabled != nil {
+		limitEnabled = *enabled
+	}
+	if !limitEnabled {
+		target.RatioLimitEnabled = false
+		target.MaxGroupRatio = 0
+		return true
+	}
+	var rawRatio float64
+	switch {
+	case maxRatio != nil:
+		rawRatio = *maxRatio
+	case !isCreate && target.RatioLimitEnabled:
+		rawRatio = target.MaxGroupRatio
+	default:
+		common.ApiErrorT(c, "Multiplier limit must be between 0 and {{max}}", map[string]any{"max": int(service.MaxTokenGroupRatioLimit)})
+		return false
+	}
+	normalized, ok := service.NormalizeTokenMaxGroupRatio(rawRatio)
+	if !ok {
+		common.ApiErrorT(c, "Multiplier limit must be between 0 and {{max}}", map[string]any{"max": int(service.MaxTokenGroupRatioLimit)})
+		return false
+	}
+	target.RatioLimitEnabled = true
+	target.MaxGroupRatio = normalized
+	return true
 }
 
 func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) bool {
@@ -269,6 +308,8 @@ func GetTokenUsage(c *gin.Context) {
 		"unlimited_quota":      token.UnlimitedQuota,
 		"model_limits":         token.GetModelLimitsMap(),
 		"model_limits_enabled": token.ModelLimitsEnabled,
+		"ratio_limit_enabled":  token.RatioLimitEnabled,
+		"max_group_ratio":      token.MaxGroupRatio,
 		"expires_at":           expiredAt,
 	}
 	// 用户额度只在令牌允许时返回；IP 白名单已由 TokenAuthReadOnly 检查。
@@ -322,6 +363,9 @@ func AddToken(c *gin.Context) {
 			return
 		}
 	}
+	if !applyTokenRatioLimit(c, &token, request.RatioLimitEnabled, request.MaxGroupRatio, true) {
+		return
+	}
 	// 检查用户令牌数量是否已达上限
 	maxTokens := operation_setting.GetMaxUserTokens()
 	count, err := model.CountUserTokens(c.GetInt("id"))
@@ -334,6 +378,7 @@ func AddToken(c *gin.Context) {
 		return
 	}
 	if token.Group == "auto" {
+		token.CrossGroupRetry = request.CrossGroupRetry == nil || *request.CrossGroupRetry
 		if !setTokenAutoGroups(c, &token, request.AutoGroups.Groups) {
 			return
 		}
@@ -362,6 +407,8 @@ func AddToken(c *gin.Context) {
 		Group:              token.Group,
 		CrossGroupRetry:    token.CrossGroupRetry,
 		AutoGroups:         token.AutoGroups,
+		RatioLimitEnabled:  token.RatioLimitEnabled,
+		MaxGroupRatio:      token.MaxGroupRatio,
 	}
 	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
 	err = cleanToken.Insert()
@@ -460,14 +507,23 @@ func UpdateToken(c *gin.Context) {
 			cleanToken.AllowUserQuotaQuery = *request.AllowUserQuotaQuery
 		}
 		cleanToken.Group = token.Group
-		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 		if token.Group != "auto" {
 			cleanToken.CrossGroupRetry = false
 			_ = cleanToken.SetAutoGroups(nil)
-		} else if request.AutoGroups.Set {
-			if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
-				return
+		} else {
+			if request.CrossGroupRetry != nil {
+				cleanToken.CrossGroupRetry = *request.CrossGroupRetry
+			} else if previous.Group != "auto" {
+				cleanToken.CrossGroupRetry = true
 			}
+			if request.AutoGroups.Set {
+				if !setTokenAutoGroups(c, cleanToken, request.AutoGroups.Groups) {
+					return
+				}
+			}
+		}
+		if !applyTokenRatioLimit(c, cleanToken, request.RatioLimitEnabled, request.MaxGroupRatio, false) {
+			return
 		}
 	}
 	err = cleanToken.Update()
@@ -496,6 +552,8 @@ func UpdateToken(c *gin.Context) {
 			{"group", previous.Group != cleanToken.Group},
 			{"cross_group_retry", previous.CrossGroupRetry != cleanToken.CrossGroupRetry},
 			{"auto_groups", previous.AutoGroups != cleanToken.AutoGroups},
+			{"ratio_limit_enabled", previous.RatioLimitEnabled != cleanToken.RatioLimitEnabled},
+			{"max_group_ratio", previous.MaxGroupRatio != cleanToken.MaxGroupRatio},
 		} {
 			if field.changed {
 				changedFields = append(changedFields, field.name)

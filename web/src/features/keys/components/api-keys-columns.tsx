@@ -28,6 +28,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { getUserGroups } from '@/lib/api'
 import { getCurrencyDisplay } from '@/lib/currency'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { API_KEY_STATUSES } from '../constants'
@@ -73,6 +74,11 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
   const { meta: currency } = getCurrencyDisplay()
   const quotaUnit = currency.kind === 'tokens' ? t('Tokens') : currency.symbol
   const groupRatios = useGroupRatios()
+  const userGroup = useAuthStore((state) => state.user?.group || '')
+  const inheritedRatio =
+    userGroup && typeof groupRatios[userGroup] === 'number'
+      ? (groupRatios[userGroup] as number)
+      : undefined
   const shouldReduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const justNowLabel = t('Just now')
@@ -158,7 +164,10 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
             <ApiKeyGroupCell
               group={group}
               ratio={groupRatios[group]}
+              inheritedRatio={inheritedRatio}
               crossGroupRetry={apiKey.cross_group_retry}
+              ratioLimitEnabled={apiKey.ratio_limit_enabled}
+              maxGroupRatio={apiKey.max_group_ratio}
               shouldReduceMotion={shouldReduceMotion}
             />
           )
@@ -233,6 +242,15 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
         meta: { pinned: 'right' as const },
       },
     ],
-    [t, quotaUnit, now, groupRatios, shouldReduceMotion, locale, justNowLabel]
+    [
+      t,
+      quotaUnit,
+      now,
+      groupRatios,
+      inheritedRatio,
+      shouldReduceMotion,
+      locale,
+      justNowLabel,
+    ]
   )
 }

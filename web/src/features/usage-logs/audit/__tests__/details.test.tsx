@@ -143,6 +143,10 @@ it.each([
     ['remain_quota', 'auto_groups', 'cross_group_retry'],
     'Remaining quota, Auto Group Chain, Cross-group retry',
   ],
+  [
+    ['ratio_limit_enabled', 'max_group_ratio'],
+    'Multiplier limit, Max group multiplier',
+  ],
   [['allow_user_quota_query'], 'Allow querying user quota'],
 ])(
   'describes token configuration changes %j',

@@ -74,4 +74,6 @@ ENV AI_BRIDGE_CYBER_POLICY_CONFIRMATION_RULES_FILE=/usr/local/share/ai-bridge/cy
 
 EXPOSE 3000
 WORKDIR /data
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${PORT:-3000}/api/status" || exit 1
 ENTRYPOINT ["/entrypoint.sh"]

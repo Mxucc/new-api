@@ -8559,5 +8559,19 @@
     "Raw Upstream Payload / SSE Stream": "Raw Upstream Payload / SSE Stream",
     "Final Bridged Response Summary": "Final Bridged Response Summary",
     "Sanitized Request Headers": "Sanitized Request Headers"
-  }
+  },
+  "Multiplier limit": "Limite de multiplicateur",
+  "Max group multiplier": "Multiplicateur de groupe maximal",
+  "Optionally cap the maximum group multiplier this API key can use.": "Limitez en option le multiplicateur de groupe maximal que cette clé API peut utiliser.",
+  "e.g. 1": "ex. 1",
+  "Multiplier limit must be between 0 and {{max}}": "La limite de multiplicateur doit être comprise entre 0 et {{max}}",
+  "Enter the maximum group multiplier allowed for this API key.": "Saisissez le multiplicateur de groupe maximal autorisé pour cette clé API.",
+  "All {{total}} candidate Auto groups exceed {{max}}x; requests with this API key will be paused.": "Les {{total}} groupes Auto candidats dépassent {{max}}x ; les requêtes avec cette clé API seront suspendues.",
+  "Auto will only dispatch to {{eligible}} of {{total}} candidate groups within {{max}}x.": "Auto ne routera que vers {{eligible}} des {{total}} groupes candidats ne dépassant pas {{max}}x.",
+  "Auto will only dispatch to groups with a multiplier of {{max}}x or lower.": "Auto ne routera que vers des groupes ayant un multiplicateur inférieur ou égal à {{max}}x.",
+  "Current group multiplier ({{ratio}}x) exceeds {{max}}x; requests with this API key will be paused.": "Le multiplicateur du groupe actuel ({{ratio}}x) dépasse {{max}}x ; les requêtes avec cette clé API seront suspendues.",
+  "Requests are paused automatically when the group multiplier exceeds {{max}}x.": "Les requêtes sont automatiquement suspendues lorsque le multiplicateur du groupe dépasse {{max}}x.",
+  "{{group}} — Paused: group multiplier ({{ratio}}x) exceeds limit ({{max}}x)": "{{group}} — Suspendu : le multiplicateur ({{ratio}}x) dépasse la limite ({{max}}x)",
+  "{{group}} (multiplier limit: ≤{{max}}x)": "{{group}} (limite : ≤{{max}}x)",
+  "Automatically selects available groups up to {{max}}x with circuit breaker mechanism": "Sélectionne automatiquement les groupes disponibles jusqu'à {{max}}x avec mécanisme de disjoncteur"
 }
