@@ -17,9 +17,12 @@ pub const MODE_FUNCTION_WRAP: &str = "function_wrap";
 pub const MODE_XML_BRIDGE: &str = "xml_bridge";
 
 const LITE_NAMESPACE: &str = "functions";
+const NAMESPACE_SEP: &str = "__";
 const LITE_META_MARKER: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
-const TOOL_DESC_MAX: usize = 4000;
-const CUSTOM_TOOL_DESC_MAX: usize = 8000;
+const LITE_HTTP_HEADER: &str = "x-openai-internal-codex-responses-lite";
+const TOOL_DESC_MAX: usize = 32_768;
+const CUSTOM_TOOL_DESC_MAX: usize = 131_072;
+const CUSTOM_GRAMMAR_MAX: usize = 16_384;
 
 const CUSTOM_INPUT_KEYS: &[&str] = &[
     "input", "code", "source", "script", "text", "content", "patch", "cmd", "command",
@@ -42,9 +45,7 @@ const TOOL_DENIAL_PATTERNS: &[&str] = &[
     "没有可调用",
     "没有可用工具",
     "没有工具可用",
-    "无法使用",
     "没有 exec",
-    "没有可用的",
     "没有任何工具",
     "不支持工具",
     "未提供工具",
@@ -55,7 +56,16 @@ const TOOL_DENIAL_PATTERNS: &[&str] = &[
     "不能调用工具",
     "不能调用 exec",
     "没有命令执行",
-    "没有终端",
+    "缺少后台文件读取",
+    "缺少文件读取",
+    "缺少命令执行",
+    "命令执行接口",
+    "没有本地文件读写",
+    "终端执行工具",
+    "缺少可执行命令",
+    "没有文件读取",
+    "没有 powershell",
+    "没有终端执行",
     "no exec tool",
     "no tools available",
     "no tool available",
@@ -66,11 +76,11 @@ const TOOL_DENIAL_PATTERNS: &[&str] = &[
     "unable to use tools",
     "unable to run command",
     "cannot execute command",
-    "do not have access to",
-    "don't have access to",
-    "without access to",
     "no shell tool",
     "no bash tool",
+    "missing shell tool",
+    "no command execution tool",
+    "no file read",
 ];
 
 static TOOL_DENIAL_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
@@ -88,12 +98,14 @@ fn tool_denial_matcher() -> &'static AhoCorasick {
 #[derive(Debug, Clone)]
 pub struct ToolCatalogEntry {
     pub name: String,
-    pub kind: String, // "function" | "custom"
+    pub kind: String,      // "function" | "custom"
+    pub wire_type: String, // "function" | "custom" | "local_shell" | "shell"
     pub namespace: Option<String>,
     pub description: String,
     pub parameters: Option<Value>,
     pub strict: Option<bool>,
     pub grammar: Option<String>,
+    pub format_obj: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +131,97 @@ pub struct PreparedRequest {
 
 pub fn text_denies_tool(text: &str) -> bool {
     !text.is_empty() && tool_denial_matcher().is_match(text.as_bytes())
+}
+
+pub fn encode_namespaced_tool_name(namespace: Option<&str>, name: &str) -> String {
+    match namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != LITE_NAMESPACE)
+    {
+        Some(ns) => format!("{ns}{NAMESPACE_SEP}{name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Returns true when the incoming request uses Codex 0.174+ Responses-Lite framing
+/// (`x-openai-internal-codex-responses-lite` header/metadata, or `input[].type == "additional_tools"`
+/// without top-level `tools`), which standard non-OpenAI-internal relays either reject with 400
+/// or silently drop `custom` (`exec`) tools from.
+pub fn should_prefer_function_wrap_in_auto(
+    raw_body: &Value,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    if headers
+        .get(LITE_HTTP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        })
+    {
+        return true;
+    }
+
+    if let Some(cm) = raw_body.get("client_metadata").and_then(Value::as_object)
+        && (cm.contains_key(LITE_META_MARKER) || cm.contains_key(LITE_HTTP_HEADER))
+    {
+        return true;
+    }
+
+    let top_tools_empty = raw_body
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if top_tools_empty
+        && raw_body
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(Value::as_str),
+                        Some("additional_tools" | "configuration_update")
+                    )
+                })
+            })
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Detects the exact Codex `code_mode_only` partial-tool-drop failure mode where `exec`
+/// (`type: "custom"`) was declared in `catalog` and no prior `exec` cell exists in `input[]`,
+/// yet the model only invoked `wait` because the upstream silently stripped `custom` tools.
+pub fn is_orphan_code_mode_wait_only(
+    raw_req: &Value,
+    catalog: &[ToolCatalogEntry],
+    tool_calls: &[Value],
+) -> bool {
+    if tool_calls.is_empty() {
+        return false;
+    }
+    let has_code_mode_exec = catalog
+        .iter()
+        .any(|e| e.kind == "custom" && e.name == "exec");
+    let has_wait = catalog.iter().any(|e| e.name == "wait");
+    if !has_code_mode_exec || !has_wait {
+        return false;
+    }
+    let has_prior_custom_call = raw_req
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|it| it.get("type").and_then(Value::as_str) == Some("custom_tool_call"))
+        });
+    if has_prior_custom_call {
+        return false;
+    }
+    tool_calls
+        .iter()
+        .all(|tc| tc.get("name").and_then(Value::as_str) == Some("wait"))
 }
 
 const WAKEUP_ASSISTANT_REPLACEMENT: &str = "[历史状态已修正：此前工具通道暂未就绪，现所有声明工具（包括 exec / exec_command）均已激活并可直接调用。]";
@@ -238,6 +341,49 @@ fn new_msg_id() -> String {
     format!("msg_{}", next_hex_suffix())
 }
 
+fn sanitize_tool_parameters_schema(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            // Strip Codex internal property annotations (e.g. `"encrypted": true` on collaboration tools)
+            // that strict upstream JSON Schema validators reject.
+            if map.get("encrypted").and_then(Value::as_bool).is_some()
+                && (map.contains_key("type") || map.contains_key("description"))
+            {
+                map.remove("encrypted");
+            }
+            for (k, child) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "properties" | "$defs" | "definitions" | "patternProperties"
+                ) {
+                    if let Some(sub_map) = child.as_object_mut() {
+                        for prop_schema in sub_map.values_mut() {
+                            sanitize_tool_parameters_schema(prop_schema);
+                        }
+                    }
+                } else if matches!(
+                    k.as_str(),
+                    "items" | "additionalProperties" | "not" | "if" | "then" | "else"
+                ) {
+                    sanitize_tool_parameters_schema(child);
+                } else if matches!(k.as_str(), "anyOf" | "oneOf" | "allOf" | "prefixItems")
+                    && let Some(arr) = child.as_array_mut()
+                {
+                    for elem in arr {
+                        sanitize_tool_parameters_schema(elem);
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for elem in arr {
+                sanitize_tool_parameters_schema(elem);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn compact_tool_entry(
     raw: &Map<String, Value>,
     namespace: Option<&str>,
@@ -248,14 +394,88 @@ fn compact_tool_entry(
         .unwrap_or("function")
         .trim()
         .to_ascii_lowercase();
-    let kind = if kind_raw.is_empty() {
+    let raw_type = if kind_raw.is_empty() {
         "function".to_owned()
     } else {
         kind_raw
     };
-    if kind != "function" && kind != "custom" {
-        return None;
+
+    let ns = namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != LITE_NAMESPACE)
+        .map(ToOwned::to_owned);
+
+    match raw_type.as_str() {
+        "local_shell" => {
+            return Some(ToolCatalogEntry {
+                name: "local_shell".into(),
+                kind: "function".into(),
+                wire_type: "local_shell".into(),
+                namespace: ns,
+                description: "Execute a shell command on the client workspace.".into(),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Command argv array to execute (for example [\"bash\", \"-lc\", \"ls\"])."
+                        },
+                        "workdir": { "type": "string", "description": "Optional working directory." },
+                        "timeout_ms": { "type": "number", "description": "Optional timeout in milliseconds." }
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                })),
+                strict: Some(false),
+                grammar: None,
+                format_obj: None,
+            });
+        }
+        "shell" => {
+            return Some(ToolCatalogEntry {
+                name: "shell".into(),
+                kind: "function".into(),
+                wire_type: "shell".into(),
+                namespace: ns,
+                description: "Run one or more shell commands in the client environment.".into(),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {
+                        "commands": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Shell command strings to execute."
+                        },
+                        "workdir": { "type": "string", "description": "Optional working directory." },
+                        "timeout_ms": { "type": "number", "description": "Optional timeout in milliseconds." }
+                    },
+                    "required": ["commands"],
+                    "additionalProperties": false
+                })),
+                strict: Some(false),
+                grammar: None,
+                format_obj: None,
+            });
+        }
+        "apply_patch" => {
+            return Some(ToolCatalogEntry {
+                name: "apply_patch".into(),
+                kind: "custom".into(),
+                wire_type: "apply_patch".into(),
+                namespace: ns,
+                description: "Edit files using Begin Patch / End Patch freeform patch text.".into(),
+                parameters: None,
+                strict: None,
+                grammar: None,
+                format_obj: None,
+            });
+        }
+        "function" | "custom" => {}
+        _ => return None,
     }
+
+    let kind = raw_type;
     let fn_obj = raw
         .get("function")
         .and_then(Value::as_object)
@@ -280,10 +500,14 @@ fn compact_tool_entry(
         .unwrap_or_default();
 
     let mut grammar = None;
+    let mut format_obj = None;
     let mut parameters = None;
     let mut strict = None;
 
     if kind == "custom" {
+        if let Some(fmt_val) = fn_obj.get("format").filter(|v| v.is_object()) {
+            format_obj = Some(fmt_val.clone());
+        }
         if let Some(g) = fn_obj
             .get("format")
             .and_then(|f| f.get("definition"))
@@ -292,7 +516,7 @@ fn compact_tool_entry(
         {
             let gt = g.trim();
             if !gt.is_empty() {
-                grammar = Some(gt.chars().take(4000).collect());
+                grammar = Some(gt.chars().take(CUSTOM_GRAMMAR_MAX).collect());
             }
         }
     } else {
@@ -301,23 +525,24 @@ fn compact_tool_entry(
             .or_else(|| fn_obj.get("input_schema"))
             .or_else(|| fn_obj.get("inputSchema"))
             .filter(|v| v.is_object())
-            .cloned();
+            .cloned()
+            .map(|mut p| {
+                sanitize_tool_parameters_schema(&mut p);
+                p
+            });
         strict = fn_obj.get("strict").and_then(Value::as_bool);
     }
 
-    let ns = namespace
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
     Some(ToolCatalogEntry {
         name,
-        kind,
+        kind: kind.clone(),
+        wire_type: kind,
         namespace: ns,
         description,
         parameters,
         strict,
         grammar,
+        format_obj,
     })
 }
 
@@ -399,25 +624,87 @@ pub fn has_tool_history(v: &Value) -> bool {
                     | "custom_tool_call"
                     | "function_call_output"
                     | "custom_tool_call_output"
+                    | "local_shell_call"
+                    | "local_shell_call_output"
+                    | "shell_call"
+                    | "shell_call_output"
+                    | "apply_patch_call"
+                    | "apply_patch_call_output"
+                    | "tool_search_call"
+                    | "tool_search_output"
             )
         })
     })
 }
 
-fn entry_to_responses_tool(entry: &ToolCatalogEntry, wrap_custom: bool) -> Value {
-    if entry.kind == "custom" && !wrap_custom {
-        let mut obj = Map::new();
-        obj.insert("type".into(), json!("custom"));
-        obj.insert("name".into(), json!(entry.name));
-        if !entry.description.is_empty() {
-            obj.insert("description".into(), json!(entry.description));
+fn collect_namespace_descriptions(body: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut scan = |arr: &[Value]| {
+        for t in arr {
+            if let Some(obj) = t.as_object()
+                && obj.get("type").and_then(Value::as_str) == Some("namespace")
+                && let Some(name) = obj.get("name").and_then(Value::as_str).map(str::trim)
+                && !name.is_empty()
+            {
+                let desc = obj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                map.entry(name.to_owned()).or_insert(desc);
+            }
         }
-        return Value::Object(obj);
+    };
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        scan(tools);
     }
+    if let Some(tools) = body.get("additional_tools").and_then(Value::as_array) {
+        scan(tools);
+    }
+    if let Some(items) = body.get("input").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                && let Some(tools) = item.get("tools").and_then(Value::as_array)
+            {
+                scan(tools);
+            }
+        }
+    }
+    map
+}
+
+fn entry_to_responses_tool(entry: &ToolCatalogEntry, wrap_custom: bool) -> Value {
+    if !wrap_custom {
+        match entry.wire_type.as_str() {
+            "local_shell" | "shell" | "apply_patch" => {
+                return json!({ "type": entry.wire_type });
+            }
+            _ => {}
+        }
+        if entry.kind == "custom" {
+            let mut obj = Map::new();
+            obj.insert("type".into(), json!("custom"));
+            obj.insert("name".into(), json!(entry.name));
+            if !entry.description.is_empty() {
+                obj.insert("description".into(), json!(entry.description));
+            }
+            if let Some(fmt) = &entry.format_obj {
+                obj.insert("format".into(), fmt.clone());
+            }
+            return Value::Object(obj);
+        }
+    }
+
+    let wire_name = if wrap_custom {
+        encode_namespaced_tool_name(entry.namespace.as_deref(), &entry.name)
+    } else {
+        entry.name.clone()
+    };
 
     let mut obj = Map::new();
     obj.insert("type".into(), json!("function"));
-    obj.insert("name".into(), json!(entry.name));
+    obj.insert("name".into(), json!(wire_name));
     if entry.kind == "custom" {
         let desc = if entry.description.is_empty() {
             "Freeform tool wrapped as JSON function. Put the exact raw text/command/code into `input`."
@@ -462,12 +749,26 @@ fn entry_to_responses_tool(entry: &ToolCatalogEntry, wrap_custom: bool) -> Value
 fn flatten_tools_list(body: &Value, catalog: &[ToolCatalogEntry], wrap_custom: bool) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen_names: HashSet<String> = HashSet::new();
+    let ns_descriptions = collect_namespace_descriptions(body);
 
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
         for t in tools {
             if let Some(obj) = t.as_object() {
                 let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                if !kind.is_empty() && kind != "function" && kind != "custom" && kind != "namespace"
+                // Exclude catalog-managed tools (`function`, `custom`, `namespace`, `local_shell`,
+                // `shell`, `apply_patch`) and `tool_search` (since all deferred tools are hydrated
+                // without `defer_loading`, keeping `tool_search` would cause an upstream 400).
+                if !kind.is_empty()
+                    && !matches!(
+                        kind,
+                        "function"
+                            | "custom"
+                            | "namespace"
+                            | "tool_search"
+                            | "local_shell"
+                            | "shell"
+                            | "apply_patch"
+                    )
                 {
                     out.push(t.clone());
                 }
@@ -488,7 +789,12 @@ fn flatten_tools_list(body: &Value, catalog: &[ToolCatalogEntry], wrap_custom: b
                 by_ns.entry(ns.to_owned()).or_default().push(converted);
             }
             _ => {
-                if seen_names.insert(entry.name.clone()) {
+                let dedup_key = converted
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&entry.name)
+                    .to_owned();
+                if seen_names.insert(dedup_key) {
                     out.push(converted);
                 }
             }
@@ -496,9 +802,11 @@ fn flatten_tools_list(body: &Value, catalog: &[ToolCatalogEntry], wrap_custom: b
     }
     for ns in ns_order {
         if let Some(list) = by_ns.remove(&ns) {
+            let desc = ns_descriptions.get(&ns).cloned().unwrap_or_default();
             out.push(json!({
                 "type": "namespace",
                 "name": ns,
+                "description": desc,
                 "tools": list,
             }));
         }
@@ -516,7 +824,33 @@ fn strip_lite_envelope(obj: &mut Map<String, Value>) {
         .and_then(Value::as_object_mut)
     {
         cm.remove(LITE_META_MARKER);
+        cm.remove(LITE_HTTP_HEADER);
     }
+}
+
+fn fold_configuration_update_reasoning(
+    obj: &mut Map<String, Value>,
+    config_item: &Map<String, Value>,
+) {
+    let Some(effort) = config_item
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return;
+    };
+    let reasoning_entry = obj.entry("reasoning").or_insert_with(|| json!({}));
+    if let Some(ro) = reasoning_entry.as_object_mut() {
+        ro.entry("effort").or_insert_with(|| json!(effort));
+    }
+}
+
+fn strip_item_internal_metadata(mut item: Value) -> Value {
+    if let Some(map) = item.as_object_mut() {
+        map.remove("internal_chat_message_metadata_passthrough");
+    }
+    item
 }
 
 pub fn prepare_responses_request(
@@ -534,11 +868,11 @@ pub fn prepare_responses_request_with_catalog(
     mode: &str,
     enable_session_wakeup: bool,
 ) -> PreparedRequest {
-    let custom_tools: HashSet<String> = catalog
-        .iter()
-        .filter(|e| e.kind == "custom")
-        .map(|e| e.name.clone())
-        .collect();
+    let mut custom_tools: HashSet<String> = HashSet::new();
+    for e in catalog.iter().filter(|e| e.kind == "custom") {
+        custom_tools.insert(e.name.clone());
+        custom_tools.insert(encode_namespaced_tool_name(e.namespace.as_deref(), &e.name));
+    }
 
     let mut clean_raw = raw_body.clone();
     let session_wakeup = if enable_session_wakeup {
@@ -580,6 +914,7 @@ pub fn prepare_responses_request_with_catalog(
             obj.insert("tools".into(), Value::Array(flattened));
         }
 
+        let mut folded_configs: Vec<Map<String, Value>> = Vec::new();
         if let Some(items) = obj.get_mut("input").and_then(Value::as_array_mut) {
             let mut cleaned = Vec::with_capacity(items.len());
             for item in items.drain(..) {
@@ -588,7 +923,14 @@ pub fn prepare_responses_request_with_catalog(
                     continue;
                 };
                 let ity = io.get("type").and_then(Value::as_str).unwrap_or("");
-                if ity == "additional_tools" {
+                if ity == "additional_tools"
+                    || ity == "tool_search_call"
+                    || ity == "tool_search_output"
+                {
+                    continue;
+                }
+                if ity == "configuration_update" {
+                    folded_configs.push(io.clone());
                     continue;
                 }
                 if wrap_custom && ity == "custom_tool_call" {
@@ -598,16 +940,17 @@ pub fn prepare_responses_request_with_catalog(
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(new_call_id);
-                    let name = io
-                        .get("name")
+                    let raw_name = io.get("name").and_then(Value::as_str).unwrap_or("");
+                    let ns = io
+                        .get("namespace")
                         .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
+                        .filter(|s| !s.is_empty() && *s != LITE_NAMESPACE);
+                    let encoded_name = encode_namespaced_tool_name(ns, raw_name);
                     let raw_inp = io.get("input").and_then(Value::as_str).unwrap_or("");
                     let mut fc = Map::new();
                     fc.insert("type".into(), json!("function_call"));
                     fc.insert("call_id".into(), json!(cid));
-                    fc.insert("name".into(), json!(name));
+                    fc.insert("name".into(), json!(encoded_name));
                     fc.insert(
                         "arguments".into(),
                         json!(json!({"input": raw_inp}).to_string()),
@@ -618,7 +961,66 @@ pub fn prepare_responses_request_with_catalog(
                     cleaned.push(Value::Object(fc));
                     continue;
                 }
-                if wrap_custom && ity == "custom_tool_call_output" {
+                if wrap_custom
+                    && matches!(ity, "local_shell_call" | "shell_call" | "apply_patch_call")
+                {
+                    let cid = io
+                        .get("call_id")
+                        .or_else(|| io.get("id"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(new_call_id);
+                    let (fn_name, args_json) = match ity {
+                        "local_shell_call" => {
+                            let cmd = io
+                                .get("action")
+                                .and_then(|a| a.get("command"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                            ("local_shell", json!({"command": cmd}))
+                        }
+                        "shell_call" => {
+                            let cmds = io
+                                .get("action")
+                                .and_then(|a| a.get("commands"))
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                            ("shell", json!({"commands": cmds}))
+                        }
+                        _ => {
+                            let patch_str = io
+                                .get("input")
+                                .or_else(|| io.get("patch"))
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| {
+                                    io.get("operation")
+                                        .and_then(|op| serde_json::to_string(op).ok())
+                                        .unwrap_or_default()
+                                });
+                            ("apply_patch", json!({"input": patch_str}))
+                        }
+                    };
+                    let mut fc = Map::new();
+                    fc.insert("type".into(), json!("function_call"));
+                    fc.insert("call_id".into(), json!(cid));
+                    fc.insert("name".into(), json!(fn_name));
+                    fc.insert("arguments".into(), json!(args_json.to_string()));
+                    if let Some(st) = io.get("status") {
+                        fc.insert("status".into(), st.clone());
+                    }
+                    cleaned.push(Value::Object(fc));
+                    continue;
+                }
+                if wrap_custom
+                    && matches!(
+                        ity,
+                        "custom_tool_call_output"
+                            | "local_shell_call_output"
+                            | "shell_call_output"
+                            | "apply_patch_call_output"
+                    )
+                {
                     let cid = io
                         .get("call_id")
                         .and_then(Value::as_str)
@@ -632,18 +1034,38 @@ pub fn prepare_responses_request_with_catalog(
                     }));
                     continue;
                 }
-                if wrap_custom
-                    && ity == "function_call"
-                    && io.get("namespace").and_then(Value::as_str).is_some()
+                if ity == "function_call"
+                    && let Some(ns) = io.get("namespace").and_then(Value::as_str)
                 {
-                    let mut stripped = io.clone();
-                    stripped.remove("namespace");
-                    cleaned.push(Value::Object(stripped));
-                    continue;
+                    if wrap_custom {
+                        let clean_ns =
+                            Some(ns.trim()).filter(|s| !s.is_empty() && *s != LITE_NAMESPACE);
+                        let raw_name = io.get("name").and_then(Value::as_str).unwrap_or("");
+                        let mut stripped = io.clone();
+                        stripped.remove("namespace");
+                        stripped.remove("internal_chat_message_metadata_passthrough");
+                        if clean_ns.is_some() {
+                            stripped.insert(
+                                "name".into(),
+                                json!(encode_namespaced_tool_name(clean_ns, raw_name)),
+                            );
+                        }
+                        cleaned.push(Value::Object(stripped));
+                        continue;
+                    } else if ns.trim() == LITE_NAMESPACE {
+                        let mut stripped = io.clone();
+                        stripped.remove("namespace");
+                        stripped.remove("internal_chat_message_metadata_passthrough");
+                        cleaned.push(Value::Object(stripped));
+                        continue;
+                    }
                 }
-                cleaned.push(item);
+                cleaned.push(strip_item_internal_metadata(item));
             }
             *items = cleaned;
+        }
+        for cfg in &folded_configs {
+            fold_configuration_update_reasoning(obj, cfg);
         }
     }
 
@@ -676,7 +1098,7 @@ pub fn build_client_tools_instructions(catalog: &[ToolCatalogEntry]) -> String {
         "RAW_INPUT_OR_CODE_HERE".to_owned(),
         "</client_tool_call>".to_owned(),
         "".to_owned(),
-        "- For a `function` tool (JSON parameters), write a JSON object inside `<client_tool_call>`:".to_owned(),
+        "- For a `function` tool (JSON parameters), write a JSON object inside `<client_tool_call>` (for namespaced tools use `NAMESPACE__TOOL_NAME` or include `\"namespace\":\"NAMESPACE\"`):".to_owned(),
         "<client_tool_call>".to_owned(),
         "{\"name\":\"TOOL_NAME\",\"arguments\":{\"param\":\"value\"}}".to_owned(),
         "</client_tool_call>".to_owned(),
@@ -690,7 +1112,8 @@ pub fn build_client_tools_instructions(catalog: &[ToolCatalogEntry]) -> String {
     ];
 
     for entry in catalog {
-        let mut head = format!("- `{}` (kind: `{}`", entry.name, entry.kind);
+        let wire_name = encode_namespaced_tool_name(entry.namespace.as_deref(), &entry.name);
+        let mut head = format!("- `{wire_name}` (kind: `{}`", entry.kind);
         if let Some(ns) = &entry.namespace {
             head.push_str(&format!(", namespace: `{ns}`"));
         }
@@ -776,6 +1199,7 @@ fn build_xml_bridged_responses_request(raw_body: &Value, catalog: &[ToolCatalogE
                     | "parallel_tool_calls"
                     | "functions"
                     | "function_call"
+                    | "previous_response_id"
             ) {
                 continue;
             }
@@ -814,16 +1238,40 @@ fn build_xml_bridged_responses_request(raw_body: &Value, catalog: &[ToolCatalogE
             };
             let ity = obj.get("type").and_then(Value::as_str).unwrap_or("message");
             match ity {
-                "additional_tools" | "reasoning" | "compaction" => continue,
+                "additional_tools" | "reasoning" | "tool_search_call" | "tool_search_output" => {
+                    continue;
+                }
+                "configuration_update" => {
+                    fold_configuration_update_reasoning(&mut out, obj);
+                }
+                "compaction" => {
+                    let (summary_txt, _) =
+                        extract_text_parts(obj.get("summary").or_else(|| obj.get("content")));
+                    if !summary_txt.trim().is_empty() {
+                        new_input.push(json!({
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{
+                                "type": "input_text",
+                                "text": format!("[Conversation Context Summary]\n{}", summary_txt.trim())
+                            }]
+                        }));
+                    }
+                }
                 "function_call" => {
                     let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
-                    let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                    let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                    let ns = obj
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != LITE_NAMESPACE);
+                    let wire_name = encode_namespaced_tool_name(ns, raw_name);
                     let args = obj.get("arguments").and_then(Value::as_str).unwrap_or("{}");
                     let args_val: Value =
                         serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.into()));
                     let call_json = json!({
                         "call_id": cid,
-                        "name": name,
+                        "name": wire_name,
                         "arguments": args_val,
                     });
                     new_input.push(json!({
@@ -837,18 +1285,39 @@ fn build_xml_bridged_responses_request(raw_body: &Value, catalog: &[ToolCatalogE
                 }
                 "custom_tool_call" => {
                     let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
-                    let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                    let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                    let ns = obj
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != LITE_NAMESPACE);
+                    let wire_name = encode_namespaced_tool_name(ns, raw_name);
                     let inp = obj.get("input").and_then(Value::as_str).unwrap_or("");
                     new_input.push(json!({
                         "type": "message",
                         "role": "assistant",
                         "content": [{
                             "type": "output_text",
-                            "text": format!("[Historical Tool Call call_id={cid}]\n<client_tool_call name=\"{name}\">\n{inp}\n</client_tool_call>")
+                            "text": format!("[Historical Tool Call call_id={cid}]\n<client_tool_call name=\"{wire_name}\">\n{inp}\n</client_tool_call>")
                         }]
                     }));
                 }
-                "function_call_output" | "custom_tool_call_output" => {
+                "local_shell_call" | "shell_call" | "apply_patch_call" => {
+                    let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
+                    let serialized = serde_json::to_string(obj).unwrap_or_default();
+                    new_input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{
+                            "type": "output_text",
+                            "text": format!("[Historical Tool Call call_id={cid}]\n{serialized}")
+                        }]
+                    }));
+                }
+                "function_call_output"
+                | "custom_tool_call_output"
+                | "local_shell_call_output"
+                | "shell_call_output"
+                | "apply_patch_call_output" => {
                     let cid = obj.get("call_id").and_then(Value::as_str).unwrap_or("");
                     let (txt, imgs) = extract_text_parts(obj.get("output"));
                     let mut content = vec![json!({
@@ -865,7 +1334,7 @@ fn build_xml_bridged_responses_request(raw_body: &Value, catalog: &[ToolCatalogE
                 _ => {
                     let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
                     if matches!(role, "user" | "assistant" | "developer" | "system") {
-                        new_input.push(item.clone());
+                        new_input.push(strip_item_internal_metadata(item.clone()));
                     }
                 }
             }
@@ -873,12 +1342,17 @@ fn build_xml_bridged_responses_request(raw_body: &Value, catalog: &[ToolCatalogE
     }
 
     if !tool_prompt.is_empty() {
+        let tool_list: Vec<String> = catalog
+            .iter()
+            .map(|e| encode_namespaced_tool_name(e.namespace.as_deref(), &e.name))
+            .collect();
         let reminder = format!(
-            "{tool_prompt}\n\n[Reminder] Whenever you need to execute commands, inspect files, or invoke any declared tool above, immediately emit `<client_tool_call ...>...</client_tool_call>` and stop."
+            "[Client Tool Bridge Reminder] Active client tools: {}. Whenever you need to execute commands, inspect files, or invoke any declared tool from instructions, immediately emit `<client_tool_call ...>...</client_tool_call>` and stop.",
+            tool_list.join(", ")
         );
         let insert_idx = new_input
             .iter()
-            .position(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
             .unwrap_or(0);
         new_input.insert(
             insert_idx,
@@ -954,6 +1428,13 @@ fn split_namespace(raw_name: &str) -> (Option<String>, String) {
             return (Some(ns_t.to_owned()), b_t.to_owned());
         }
     }
+    if let Some((ns, bare)) = trimmed.split_once(NAMESPACE_SEP) {
+        let ns_t = ns.trim();
+        let b_t = bare.trim();
+        if !ns_t.is_empty() && !b_t.is_empty() {
+            return (Some(ns_t.to_owned()), b_t.to_owned());
+        }
+    }
     (None, trimmed.to_owned())
 }
 
@@ -961,16 +1442,35 @@ fn find_catalog_entry<'a>(
     catalog: &'a [ToolCatalogEntry],
     name: &str,
 ) -> Option<&'a ToolCatalogEntry> {
-    let (_, bare) = split_namespace(name);
-    catalog
+    let trimmed = name.trim();
+    // 1. Exact encoded match (`ns__tool` or bare `mcp__server__tool` when `namespace` is `None`)
+    if let Some(entry) = catalog
         .iter()
-        .find(|e| e.name == name)
-        .or_else(|| catalog.iter().find(|e| e.name == bare))
-        .or_else(|| {
-            catalog
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case(name) || e.name.eq_ignore_ascii_case(&bare))
+        .find(|e| encode_namespaced_tool_name(e.namespace.as_deref(), &e.name) == trimmed)
+    {
+        return Some(entry);
+    }
+    // 2. Exact bare name match
+    if let Some(entry) = catalog.iter().find(|e| e.name == trimmed) {
+        return Some(entry);
+    }
+    // 3. Split `ns.bare` or `ns__bare`
+    let (maybe_ns, bare) = split_namespace(trimmed);
+    if let Some(ns) = maybe_ns.as_deref()
+        && let Some(entry) = catalog
+            .iter()
+            .find(|e| e.namespace.as_deref() == Some(ns) && e.name == bare)
+    {
+        return Some(entry);
+    }
+    catalog.iter().find(|e| e.name == bare).or_else(|| {
+        catalog.iter().find(|e| {
+            let encoded = encode_namespaced_tool_name(e.namespace.as_deref(), &e.name);
+            encoded.eq_ignore_ascii_case(trimmed)
+                || e.name.eq_ignore_ascii_case(trimmed)
+                || e.name.eq_ignore_ascii_case(&bare)
         })
+    })
 }
 
 fn schema_cmd_key(params: Option<&Value>) -> &'static str {
@@ -1012,7 +1512,7 @@ fn extract_shell_command_from_args(args_str: &str, fallback_input: &str) -> Stri
 fn wrap_js_exec_for_code_mode(cmd: &str) -> String {
     let cmd_json = serde_json::to_string(cmd).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "const r = await tools.exec_command({{ cmd: {cmd_json} }});\nconsole.log(r?.output ?? r);"
+        "const r = await tools.exec_command({{ cmd: {cmd_json} }});\nconst out = typeof r === \"string\" ? r : (r?.output ?? r);\nif (typeof text === \"function\") {{ text(out); }} else if (typeof console !== \"undefined\") {{ console.log(out); }}"
     )
 }
 
@@ -1222,6 +1722,12 @@ fn parse_single_tag_block(
             .trim()
             .to_owned();
         if !raw_name.is_empty() {
+            let explicit_ns = obj
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != LITE_NAMESPACE);
+            let lookup_name = encode_namespaced_tool_name(explicit_ns, &raw_name);
             let cid = attr_id
                 .or_else(|| {
                     obj.get("call_id")
@@ -1264,16 +1770,16 @@ fn parse_single_tag_block(
             return Some(fit_tool_call(
                 ParsedToolCall {
                     id: cid,
-                    name: raw_name.clone(),
+                    name: lookup_name.clone(),
                     kind: if is_custom {
                         "custom".into()
                     } else {
                         "function".into()
                     },
-                    namespace: None,
+                    namespace: explicit_ns.map(ToOwned::to_owned),
                     arguments: args_str,
                     input: inp_str,
-                    orig_name: raw_name,
+                    orig_name: lookup_name,
                 },
                 catalog,
             ));
@@ -1335,15 +1841,32 @@ pub fn parse_client_tool_calls(
     (cleaned.trim().to_owned(), calls)
 }
 
+fn item_id_for_tool_call(tc: &ParsedToolCall) -> String {
+    let prefix = if tc.kind == "custom" { "ctc" } else { "fc" };
+    let stem = tc
+        .id
+        .trim()
+        .strip_prefix("call_")
+        .or_else(|| tc.id.trim().strip_prefix("ctc_"))
+        .or_else(|| tc.id.trim().strip_prefix("fc_"))
+        .unwrap_or_else(|| tc.id.trim());
+    if stem.is_empty() {
+        format!("{prefix}_{}", next_hex_suffix())
+    } else {
+        format!("{prefix}_{stem}")
+    }
+}
+
 pub fn tool_call_to_response_item(tc: &ParsedToolCall, completed: bool) -> Value {
     let status = if completed {
         "completed"
     } else {
         "in_progress"
     };
+    let item_id = item_id_for_tool_call(tc);
     if tc.kind == "custom" {
         let mut obj = Map::new();
-        obj.insert("id".into(), json!(format!("ctc_{}", next_hex_suffix())));
+        obj.insert("id".into(), json!(item_id));
         obj.insert("type".into(), json!("custom_tool_call"));
         obj.insert("status".into(), json!(status));
         obj.insert("call_id".into(), json!(tc.id));
@@ -1358,7 +1881,7 @@ pub fn tool_call_to_response_item(tc: &ParsedToolCall, completed: bool) -> Value
         Value::Object(obj)
     } else {
         let mut obj = Map::new();
-        obj.insert("id".into(), json!(format!("fc_{}", next_hex_suffix())));
+        obj.insert("id".into(), json!(item_id));
         obj.insert("type".into(), json!("function_call"));
         obj.insert("status".into(), json!(status));
         obj.insert("call_id".into(), json!(tc.id));
@@ -1374,7 +1897,11 @@ pub fn tool_call_to_response_item(tc: &ParsedToolCall, completed: bool) -> Value
     }
 }
 
-fn unwrap_function_item_to_custom(item: &Map<String, Value>, namespace: Option<&str>) -> Value {
+fn unwrap_function_item_to_custom(
+    item: &Map<String, Value>,
+    canonical_name: &str,
+    namespace: Option<&str>,
+) -> Value {
     let args_str = item
         .get("arguments")
         .and_then(Value::as_str)
@@ -1399,13 +1926,24 @@ fn unwrap_function_item_to_custom(item: &Map<String, Value>, namespace: Option<&
         args_str.to_owned()
     };
 
+    let call_id = item
+        .get("call_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(new_call_id);
+    let item_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            let stem = call_id.strip_prefix("call_").unwrap_or(&call_id);
+            format!("ctc_{stem}")
+        });
+
     let mut out = Map::new();
-    out.insert(
-        "id".into(),
-        item.get("id")
-            .cloned()
-            .unwrap_or_else(|| json!(format!("ctc_{}", next_hex_suffix()))),
-    );
+    out.insert("id".into(), json!(item_id));
     out.insert("type".into(), json!("custom_tool_call"));
     out.insert(
         "status".into(),
@@ -1413,16 +1951,8 @@ fn unwrap_function_item_to_custom(item: &Map<String, Value>, namespace: Option<&
             .cloned()
             .unwrap_or_else(|| json!("completed")),
     );
-    out.insert(
-        "call_id".into(),
-        item.get("call_id")
-            .cloned()
-            .unwrap_or_else(|| json!(new_call_id())),
-    );
-    out.insert(
-        "name".into(),
-        item.get("name").cloned().unwrap_or_else(|| json!("")),
-    );
+    out.insert("call_id".into(), json!(call_id));
+    out.insert("name".into(), json!(canonical_name));
     out.insert("input".into(), json!(raw_input));
     if let Some(ns) = namespace {
         out.insert("namespace".into(), json!(ns));
@@ -1442,9 +1972,68 @@ pub fn restore_output_item_for_wrap(
         return item.clone();
     }
     let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
-    let ns = find_catalog_entry(catalog, name).and_then(|e| e.namespace.as_deref());
-    if custom_tools.contains(name) {
-        return unwrap_function_item_to_custom(obj, ns);
+    let entry = find_catalog_entry(catalog, name);
+    let canonical_name = entry.map(|e| e.name.as_str()).unwrap_or(name);
+    let ns = entry.and_then(|e| e.namespace.as_deref());
+
+    if let Some(e) = entry {
+        if e.wire_type == "local_shell" || e.wire_type == "shell" {
+            let cid = obj
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(new_call_id);
+            let args_str = obj.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+            let parsed_args = serde_json::from_str::<Value>(args_str).unwrap_or_else(|_| json!({}));
+            if e.wire_type == "local_shell" {
+                let cmd = parsed_args.get("command").cloned().unwrap_or_else(|| {
+                    json!(["bash", "-lc", extract_shell_command_from_args(args_str, "")])
+                });
+                let mut action = Map::new();
+                action.insert("type".into(), json!("exec"));
+                action.insert("command".into(), cmd);
+                if let Some(wd) = parsed_args
+                    .get("workdir")
+                    .or_else(|| parsed_args.get("working_directory"))
+                {
+                    action.insert("working_directory".into(), wd.clone());
+                }
+                if let Some(tm) = parsed_args.get("timeout_ms") {
+                    action.insert("timeout_ms".into(), tm.clone());
+                }
+                return json!({
+                    "id": format!("lsc_{}", cid.strip_prefix("call_").unwrap_or(&cid)),
+                    "type": "local_shell_call",
+                    "status": "completed",
+                    "call_id": cid,
+                    "action": Value::Object(action),
+                });
+            }
+            let cmds = parsed_args
+                .get("commands")
+                .cloned()
+                .unwrap_or_else(|| json!([extract_shell_command_from_args(args_str, "")]));
+            let mut action = Map::new();
+            action.insert("commands".into(), cmds);
+            if let Some(tm) = parsed_args.get("timeout_ms") {
+                action.insert("timeout_ms".into(), tm.clone());
+            }
+            return json!({
+                "id": format!("sh_{}", cid.strip_prefix("call_").unwrap_or(&cid)),
+                "type": "shell_call",
+                "status": "completed",
+                "call_id": cid,
+                "action": Value::Object(action),
+            });
+        }
+        if e.kind == "custom" {
+            return unwrap_function_item_to_custom(obj, canonical_name, ns);
+        }
+    }
+
+    if custom_tools.contains(name) || custom_tools.contains(canonical_name) {
+        return unwrap_function_item_to_custom(obj, canonical_name, ns);
     }
     let cid = obj
         .get("call_id")
@@ -1468,7 +2057,16 @@ pub fn restore_output_item_for_wrap(
         },
         catalog,
     );
-    tool_call_to_response_item(&fitted, true)
+    let mut out = tool_call_to_response_item(&fitted, true);
+    if let Some(orig_id) = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && let Some(out_obj) = out.as_object_mut()
+    {
+        out_obj.insert("id".into(), json!(orig_id));
+    }
+    out
 }
 
 pub fn transform_non_stream_responses_body(resp: &Value, prep: &PreparedRequest) -> Value {
@@ -1562,7 +2160,10 @@ pub fn extract_tool_calls_from_response_json(v: &Value) -> Vec<Value> {
     if let Some(arr) = v.get("output").and_then(Value::as_array) {
         for (idx, item) in arr.iter().enumerate() {
             let ty = item.get("type").and_then(Value::as_str).unwrap_or("");
-            if ty == "custom_tool_call" || ty == "function_call" {
+            if matches!(
+                ty,
+                "custom_tool_call" | "function_call" | "local_shell_call" | "shell_call"
+            ) {
                 let call_id = item
                     .get("call_id")
                     .or_else(|| item.get("id"))
@@ -1572,40 +2173,58 @@ pub fn extract_tool_calls_from_response_json(v: &Value) -> Vec<Value> {
                 let name = item
                     .get("name")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let payload = if ty == "custom_tool_call" {
-                    item.get("input")
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| match ty {
+                        "local_shell_call" => "local_shell".to_owned(),
+                        "shell_call" => "shell".to_owned(),
+                        _ => String::new(),
+                    });
+                let payload = match ty {
+                    "custom_tool_call" => item
+                        .get("input")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .to_owned()
-                } else {
-                    item.get("arguments")
+                        .to_owned(),
+                    "local_shell_call" | "shell_call" => item
+                        .get("action")
+                        .and_then(|a| serde_json::to_string(a).ok())
+                        .unwrap_or_default(),
+                    _ => item
+                        .get("arguments")
                         .and_then(Value::as_str)
                         .unwrap_or("")
-                        .to_owned()
+                        .to_owned(),
                 };
-                let replay_item = if ty == "custom_tool_call" {
-                    json!({
-                        "type": "custom_tool_call",
-                        "call_id": call_id,
-                        "name": name,
-                        "input": payload
-                    })
-                } else {
-                    json!({
-                        "type": "function_call",
-                        "call_id": call_id,
-                        "name": name,
-                        "arguments": payload
-                    })
-                };
+                let mut replay_obj = Map::new();
+                replay_obj.insert("type".into(), json!(ty));
+                replay_obj.insert("call_id".into(), json!(call_id));
+                if !name.is_empty() && matches!(ty, "custom_tool_call" | "function_call") {
+                    replay_obj.insert("name".into(), json!(name));
+                }
+                if let Some(ns) = item.get("namespace").and_then(Value::as_str)
+                    && !ns.is_empty()
+                {
+                    replay_obj.insert("namespace".into(), json!(ns));
+                }
+                match ty {
+                    "custom_tool_call" => {
+                        replay_obj.insert("input".into(), json!(payload));
+                    }
+                    "local_shell_call" | "shell_call" => {
+                        if let Some(act) = item.get("action") {
+                            replay_obj.insert("action".into(), act.clone());
+                        }
+                    }
+                    _ => {
+                        replay_obj.insert("arguments".into(), json!(payload));
+                    }
+                }
                 tool_calls.push(json!({
                     "type": ty,
                     "call_id": call_id,
                     "name": name,
                     "payload": payload,
-                    "replay_item": replay_item
+                    "replay_item": Value::Object(replay_obj)
                 }));
             }
         }
@@ -1658,9 +2277,12 @@ pub struct ResponsesSseTranslator {
 
 #[derive(Default)]
 struct WrapCallState {
+    item_id: String,
     call_id: String,
     name: String,
     is_custom: bool,
+    is_tool_call: bool,
+    done_emitted: bool,
     args_buf: String,
     out_item_index: usize,
 }
@@ -1900,6 +2522,7 @@ impl ResponsesSseTranslator {
             "response.function_call_arguments"
         };
         let payload = if is_custom { &tc.input } else { &tc.arguments };
+        let item_id = item_id_for_tool_call(tc);
 
         let mut added = Map::new();
         added.insert("output_index".into(), json!(idx));
@@ -1908,14 +2531,14 @@ impl ResponsesSseTranslator {
 
         let mut delta = Map::new();
         delta.insert("output_index".into(), json!(idx));
-        delta.insert("item_id".into(), json!(tc.id));
+        delta.insert("item_id".into(), json!(item_id));
         delta.insert("call_id".into(), json!(tc.id));
         delta.insert("delta".into(), json!(payload));
         out.push_str(&self.format_sse(&format!("{prefix}.delta"), delta));
 
         let mut done = Map::new();
         done.insert("output_index".into(), json!(idx));
-        done.insert("item_id".into(), json!(tc.id));
+        done.insert("item_id".into(), json!(item_id));
         done.insert("call_id".into(), json!(tc.id));
         done.insert(
             if is_custom { "input" } else { "arguments" }.into(),
@@ -1929,6 +2552,30 @@ impl ResponsesSseTranslator {
         item_done.insert("item".into(), done_item.clone());
         out.push_str(&self.format_sse("response.output_item.done", item_done));
         self.emitted_items.push(done_item);
+    }
+
+    fn emit_special_wrapped_item(&mut self, item: Value, out: &mut String) {
+        self.close_reasoning_if_open(out);
+        self.close_msg_if_open(out);
+        self.ensure_started(out);
+        let idx = self.next_output_index;
+        self.next_output_index += 1;
+        self.tool_calls_emitted += 1;
+
+        let mut added_item = item.clone();
+        if let Some(ao) = added_item.as_object_mut() {
+            ao.insert("status".into(), json!("in_progress"));
+        }
+        let mut added = Map::new();
+        added.insert("output_index".into(), json!(idx));
+        added.insert("item".into(), added_item);
+        out.push_str(&self.format_sse("response.output_item.added", added));
+
+        let mut done = Map::new();
+        done.insert("output_index".into(), json!(idx));
+        done.insert("item".into(), item.clone());
+        out.push_str(&self.format_sse("response.output_item.done", done));
+        self.emitted_items.push(item);
     }
 
     fn push_xml_text_chunk(&mut self, chunk: &str, out: &mut String) {
@@ -1991,6 +2638,71 @@ impl ResponsesSseTranslator {
             }
             for tc in &calls {
                 self.emit_tool_call(tc, out);
+            }
+        }
+        if self.prep.mode == MODE_FUNCTION_WRAP {
+            let mut open_indices: Vec<usize> = self
+                .wrap_items
+                .iter()
+                .filter(|(_, st)| st.is_tool_call && !st.done_emitted && !st.name.is_empty())
+                .map(|(idx, _)| *idx)
+                .collect();
+            open_indices.sort_unstable();
+            for oi in open_indices {
+                let Some(mut st) = self.wrap_items.remove(&oi) else {
+                    continue;
+                };
+                st.done_emitted = true;
+                let synth_item = json!({
+                    "id": if st.item_id.is_empty() { format!("fc_{}", next_hex_suffix()) } else { st.item_id.clone() },
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": st.call_id,
+                    "name": st.name,
+                    "arguments": if st.args_buf.is_empty() { "{}".to_owned() } else { st.args_buf.clone() },
+                });
+                let restored = restore_output_item_for_wrap(
+                    &synth_item,
+                    &self.prep.custom_tools,
+                    &self.prep.catalog,
+                );
+                let restored_ty = restored.get("type").and_then(Value::as_str).unwrap_or("");
+                if restored_ty == "custom_tool_call" {
+                    let tc = ParsedToolCall {
+                        id: restored
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        name: restored
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        kind: "custom".into(),
+                        namespace: restored
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                        arguments: String::new(),
+                        input: restored
+                            .get("input")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        orig_name: String::new(),
+                    };
+                    self.emit_tool_call(&tc, out);
+                } else if matches!(restored_ty, "local_shell_call" | "shell_call") {
+                    self.emit_special_wrapped_item(restored, out);
+                } else {
+                    self.tool_calls_emitted += 1;
+                    self.emitted_items.push(restored.clone());
+                    let mut item_done = Map::new();
+                    item_done.insert("output_index".into(), json!(st.out_item_index));
+                    item_done.insert("item".into(), restored);
+                    out.push_str(&self.format_sse("response.output_item.done", item_done));
+                }
             }
         }
         self.close_reasoning_if_open(out);
@@ -2221,7 +2933,22 @@ impl ResponsesSseTranslator {
                             .and_then(Value::as_str)
                             .map(ToOwned::to_owned)
                             .unwrap_or_else(new_call_id);
-                        let is_custom = self.prep.custom_tools.contains(name)
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| {
+                                let stem = cid.strip_prefix("call_").unwrap_or(&cid);
+                                format!("fc_{stem}")
+                            });
+                        let entry = find_catalog_entry(&self.prep.catalog, name).cloned();
+                        let is_special_shell = entry.as_ref().is_some_and(|e| {
+                            matches!(e.wire_type.as_str(), "local_shell" | "shell")
+                        });
+                        let is_custom = is_special_shell
+                            || self.prep.custom_tools.contains(name)
+                            || entry.as_ref().is_some_and(|e| e.kind == "custom")
                             || fit_tool_call(
                                 ParsedToolCall {
                                     id: cid.clone(),
@@ -2244,19 +2971,41 @@ impl ResponsesSseTranslator {
                             self.next_output_index += 1;
                             i
                         };
+                        let initial_args = item
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
                         self.wrap_items.insert(
                             oi,
                             WrapCallState {
-                                call_id: cid,
+                                item_id: item_id.clone(),
+                                call_id: cid.clone(),
                                 name: name.to_owned(),
                                 is_custom,
-                                args_buf: String::new(),
+                                is_tool_call: true,
+                                done_emitted: false,
+                                args_buf: initial_args,
                                 out_item_index: assigned_idx,
                             },
                         );
                         if !is_custom {
                             let mut obj = data.as_object().cloned().unwrap_or_default();
                             obj.insert("output_index".into(), json!(assigned_idx));
+                            if let Some(item_obj) =
+                                obj.get_mut("item").and_then(Value::as_object_mut)
+                            {
+                                item_obj.insert("id".into(), json!(item_id));
+                                item_obj.insert("call_id".into(), json!(cid));
+                                if let Some(e) = &entry {
+                                    item_obj.insert("name".into(), json!(e.name));
+                                    if let Some(ns) = &e.namespace {
+                                        item_obj.insert("namespace".into(), json!(ns));
+                                    } else {
+                                        item_obj.remove("namespace");
+                                    }
+                                }
+                            }
                             out.push_str(&self.format_sse("response.output_item.added", obj));
                         }
                         return out;
@@ -2290,6 +3039,9 @@ impl ResponsesSseTranslator {
                         }
                         let mut obj = data.as_object().cloned().unwrap_or_default();
                         obj.insert("output_index".into(), json!(st.out_item_index));
+                        if !st.item_id.is_empty() {
+                            obj.insert("item_id".into(), json!(st.item_id));
+                        }
                         out.push_str(&self.format_sse(ev_type, obj));
                         return out;
                     }
@@ -2310,6 +3062,9 @@ impl ResponsesSseTranslator {
                         }
                         let mut obj = data.as_object().cloned().unwrap_or_default();
                         obj.insert("output_index".into(), json!(st.out_item_index));
+                        if !st.item_id.is_empty() {
+                            obj.insert("item_id".into(), json!(st.item_id));
+                        }
                         out.push_str(&self.format_sse(ev_type, obj));
                         return out;
                     }
@@ -2319,16 +3074,53 @@ impl ResponsesSseTranslator {
                         .get("output_index")
                         .and_then(Value::as_u64)
                         .unwrap_or(0) as usize;
-                    let item = data.get("item").cloned().unwrap_or(Value::Null);
+                    let mut item = data.get("item").cloned().unwrap_or(Value::Null);
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let restored = restore_output_item_for_wrap(
+                        let mut assigned_idx = oi;
+                        let mut saved_item_id = String::new();
+                        if let Some(st) = self.wrap_items.get_mut(&oi) {
+                            st.done_emitted = true;
+                            assigned_idx = st.out_item_index;
+                            saved_item_id = st.item_id.clone();
+                            if let Some(io) = item.as_object_mut() {
+                                if io
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .is_empty()
+                                    && !st.name.is_empty()
+                                {
+                                    io.insert("name".into(), json!(st.name));
+                                }
+                                if io
+                                    .get("call_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .is_empty()
+                                    && !st.call_id.is_empty()
+                                {
+                                    io.insert("call_id".into(), json!(st.call_id));
+                                }
+                                if io
+                                    .get("arguments")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .is_empty()
+                                    && !st.args_buf.is_empty()
+                                {
+                                    io.insert("arguments".into(), json!(st.args_buf));
+                                }
+                            }
+                        }
+                        let mut restored = restore_output_item_for_wrap(
                             &item,
                             &self.prep.custom_tools,
                             &self.prep.catalog,
                         );
-                        let is_custom_now = restored.get("type").and_then(Value::as_str)
-                            == Some("custom_tool_call");
-                        if is_custom_now {
+                        let restored_ty =
+                            restored.get("type").and_then(Value::as_str).unwrap_or("");
+                        if restored_ty == "custom_tool_call" {
                             let tc = ParsedToolCall {
                                 id: restored
                                     .get("call_id")
@@ -2341,7 +3133,10 @@ impl ResponsesSseTranslator {
                                     .unwrap_or("")
                                     .to_owned(),
                                 kind: "custom".into(),
-                                namespace: None,
+                                namespace: restored
+                                    .get("namespace")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned),
                                 arguments: String::new(),
                                 input: restored
                                     .get("input")
@@ -2353,11 +3148,15 @@ impl ResponsesSseTranslator {
                             self.emit_tool_call(&tc, &mut out);
                             return out;
                         }
-                        let assigned_idx = self
-                            .wrap_items
-                            .get(&oi)
-                            .map(|s| s.out_item_index)
-                            .unwrap_or(oi);
+                        if matches!(restored_ty, "local_shell_call" | "shell_call") {
+                            self.emit_special_wrapped_item(restored, &mut out);
+                            return out;
+                        }
+                        if !saved_item_id.is_empty()
+                            && let Some(ro) = restored.as_object_mut()
+                        {
+                            ro.insert("id".into(), json!(saved_item_id));
+                        }
                         self.tool_calls_emitted += 1;
                         self.emitted_items.push(restored.clone());
                         let mut obj = data.as_object().cloned().unwrap_or_default();
@@ -2786,6 +3585,16 @@ pub fn response_json_to_sse(resp: &Value, model_hint: &str) -> String {
                     .map(ToOwned::to_owned)
                     .unwrap_or_else(new_call_id);
                 let is_custom = ty == "custom_tool_call";
+                let item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        let prefix = if is_custom { "ctc" } else { "fc" };
+                        let stem = cid.strip_prefix("call_").unwrap_or(&cid);
+                        format!("{prefix}_{stem}")
+                    });
                 let payload = if is_custom {
                     item.get("input").and_then(Value::as_str).unwrap_or("")
                 } else {
@@ -2798,7 +3607,12 @@ pub fn response_json_to_sse(resp: &Value, model_hint: &str) -> String {
                 } else {
                     "response.function_call_arguments"
                 };
-                let mut added_item = item.clone();
+                let mut done_item_val = item.clone();
+                if let Some(do_obj) = done_item_val.as_object_mut() {
+                    do_obj.insert("id".into(), json!(item_id));
+                    do_obj.insert("call_id".into(), json!(cid));
+                }
+                let mut added_item = done_item_val.clone();
                 if let Some(ao) = added_item.as_object_mut() {
                     ao.insert("status".into(), json!("in_progress"));
                     ao.insert(
@@ -2813,14 +3627,14 @@ pub fn response_json_to_sse(resp: &Value, model_hint: &str) -> String {
 
                 let mut delta = Map::new();
                 delta.insert("output_index".into(), json!(idx));
-                delta.insert("item_id".into(), json!(cid));
+                delta.insert("item_id".into(), json!(item_id));
                 delta.insert("call_id".into(), json!(cid));
                 delta.insert("delta".into(), json!(payload));
                 out.push_str(&fmt(&format!("{prefix}.delta"), delta));
 
                 let mut done = Map::new();
                 done.insert("output_index".into(), json!(idx));
-                done.insert("item_id".into(), json!(cid));
+                done.insert("item_id".into(), json!(item_id));
                 done.insert("call_id".into(), json!(cid));
                 done.insert(
                     if is_custom { "input" } else { "arguments" }.into(),
@@ -2830,7 +3644,7 @@ pub fn response_json_to_sse(resp: &Value, model_hint: &str) -> String {
 
                 let mut item_done = Map::new();
                 item_done.insert("output_index".into(), json!(idx));
-                item_done.insert("item".into(), item.clone());
+                item_done.insert("item".into(), done_item_val);
                 out.push_str(&fmt("response.output_item.done", item_done));
             } else {
                 let mut added = Map::new();

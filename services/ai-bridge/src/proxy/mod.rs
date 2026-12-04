@@ -1037,6 +1037,38 @@ pub async fn handle_protocol(
         return cooldown.into_response();
     }
 
+    // Fast-fail WebSocket upgrade attempts on `GET /v1/responses` with HTTP/1.1 426 so
+    // Codex 0.174+ (`prefer_websockets = true`) immediately falls back to HTTPS POST
+    // without wasting 5 reconnect attempts or upstream queue permits.
+    if method == Method::GET
+        && path.trim_end_matches('/') == "/v1/responses"
+        && headers
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    {
+        let summary = PromptSummary::default();
+        logger::log_request(logger::RequestLog {
+            api_key: &api_key,
+            method: method.as_str(),
+            path: &path,
+            status: StatusCode::UPGRADE_REQUIRED.as_u16(),
+            latency: started_at.elapsed(),
+            queue_wait: Duration::ZERO,
+            prompt_summary: &summary,
+            queued: false,
+            upstream_status: None,
+        });
+        let mut resp = json_error_response(
+            StatusCode::UPGRADE_REQUIRED,
+            "WebSocket transport is not supported on this gateway; use HTTPS POST /v1/responses",
+            "websocket_unsupported",
+        );
+        resp.headers_mut()
+            .insert(header::UPGRADE, HeaderValue::from_static("HTTP/1.1"));
+        return resp;
+    }
+
     if should_stream_request_body_without_buffering(
         &method,
         &path,

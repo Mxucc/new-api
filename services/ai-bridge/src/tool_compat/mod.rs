@@ -25,7 +25,11 @@ pub const MAX_LEARNED_MODES: usize = 2_048;
 pub const MAX_RECENT_RECORDS: usize = 60;
 pub const MAX_TRACE_CHARS: usize = 24_576;
 pub const WILDCARD_KEY_SCOPE: &str = "*";
+/// Auto-downgraded `xml_bridge` entries expire after 30 minutes so transient upstream
+/// errors or prose false-positives cannot permanently lock a `(key, model)` pair.
+pub const AUTO_XML_BRIDGE_TTL_MS: u64 = 30 * 60 * 1_000;
 
+const MODEL_MARKER_COUNT: usize = 4;
 static BODY_GATE_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
 
 fn body_gate_matcher() -> &'static AhoCorasick {
@@ -33,23 +37,38 @@ fn body_gate_matcher() -> &'static AhoCorasick {
         AhoCorasick::builder()
             .ascii_case_insensitive(true)
             .build([
+                // 0..MODEL_MARKER_COUNT: OpenAI / Codex Responses model family markers
                 "gpt-",
+                "codex-",
+                "\"o3",
+                "\"o4",
+                // MODEL_MARKER_COUNT..: tool declaration & tool history markers
                 "\"tools\"",
                 "\"additional_tools\"",
                 "\"functions\"",
                 "\"function_call\"",
                 "\"custom_tool_call\"",
+                "\"local_shell_call\"",
+                "\"shell_call\"",
+                "\"apply_patch_call\"",
+                "\"tool_search_call\"",
             ])
             .expect("static tool_compat body gate patterns must compile")
     })
 }
 
-/// Returns true strictly for `gpt-*` text/reasoning models on `/v1/responses`,
-/// excluding image, audio, realtime, tts, transcription, embedding, moderation,
-/// search-preview, and legacy instruct models.
+/// Returns true for OpenAI / Codex text & reasoning models on `/v1/responses`
+/// (`gpt-*`, `codex-*`, `o3*`, `o4*`), excluding image, audio, realtime, tts,
+/// transcription, embedding, moderation, search-preview, and legacy instruct models.
 pub fn is_gpt_text_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    if !m.starts_with("gpt-") || m.len() <= 4 {
+    let is_supported_family = (m.starts_with("gpt-") && m.len() > 4)
+        || (m.starts_with("codex-") && m.len() > 6)
+        || m == "o3"
+        || m.starts_with("o3-")
+        || m == "o4"
+        || m.starts_with("o4-");
+    if !is_supported_family {
         return false;
     }
     const NON_TEXT_TOKENS: &[&str] = &[
@@ -82,8 +101,8 @@ struct MinimalResponsesModel<'a> {
 /// Fast zero-allocation pre-gate + lightweight `model` check for `/v1/responses`.
 /// Returns `Some(model)` only when:
 /// 1) `method == POST && path == "/v1/responses"`,
-/// 2) body contains `"gpt-"` AND at least one tool/history marker,
-/// 3) `model` is a `gpt-*` text model.
+/// 2) body contains a supported model family marker AND at least one tool/history marker,
+/// 3) `model` passes `is_gpt_text_model`.
 pub fn match_eligible_gpt_responses_model(
     method: &Method,
     path: &str,
@@ -94,19 +113,19 @@ pub fn match_eligible_gpt_responses_model(
         return None;
     }
 
-    let mut has_gpt_prefix = false;
+    let mut has_model_marker = false;
     let mut has_tool_marker = false;
     for mat in body_gate_matcher().find_iter(body) {
-        if mat.pattern().as_usize() == 0 {
-            has_gpt_prefix = true;
+        if mat.pattern().as_usize() < MODEL_MARKER_COUNT {
+            has_model_marker = true;
         } else {
             has_tool_marker = true;
         }
-        if has_gpt_prefix && has_tool_marker {
+        if has_model_marker && has_tool_marker {
             break;
         }
     }
-    if !has_gpt_prefix || !has_tool_marker {
+    if !has_model_marker || !has_tool_marker {
         return None;
     }
 
@@ -229,6 +248,18 @@ impl ToolCompatState {
         )
     }
 
+    fn lookup_valid_entry(&self, id: &str, now_ms: u64) -> Option<LearnedToolModeEntry> {
+        let entry = self.learned_modes.get(id)?.clone();
+        if entry.source != "manual"
+            && entry.mode == transform::MODE_XML_BRIDGE
+            && now_ms.saturating_sub(entry.updated_at_ms) > AUTO_XML_BRIDGE_TTL_MS
+        {
+            drop(self.learned_modes.remove(id));
+            return None;
+        }
+        Some(entry)
+    }
+
     /// Resolves `(effective_mode, is_auto_mode)` for a `(key_fingerprint, model)` request.
     pub fn resolve_mode(
         &self,
@@ -236,23 +267,49 @@ impl ToolCompatState {
         key_fingerprint: &str,
         model: &str,
     ) -> (&'static str, bool) {
+        self.resolve_mode_for_request(configured, key_fingerprint, model, false)
+    }
+
+    /// Resolves `(effective_mode, is_auto_mode)` while promoting Codex 0.174+ Responses-Lite
+    /// payloads (`input[].type == "additional_tools"` without top-level `tools`) directly to
+    /// `function_wrap` in `auto` mode unless an administrator explicitly pinned a mode.
+    pub fn resolve_mode_for_request(
+        &self,
+        configured: ToolCompatModeConfig,
+        key_fingerprint: &str,
+        model: &str,
+        prefer_function_wrap: bool,
+    ) -> (&'static str, bool) {
         if configured != ToolCompatModeConfig::Auto {
             return (configured.to_runtime_mode(), false);
         }
 
+        let now_ms = unix_time_millis();
         let specific_id = Self::entry_key(key_fingerprint, model);
-        if let Some(entry) = self.learned_modes.get(&specific_id) {
+        if let Some(entry) = self.lookup_valid_entry(&specific_id, now_ms) {
             let is_manual = entry.source == "manual";
-            return (normalize_runtime_mode(&entry.mode), !is_manual);
+            let resolved = normalize_runtime_mode(&entry.mode);
+            if !is_manual && prefer_function_wrap && resolved == transform::MODE_PASSTHROUGH {
+                return (transform::MODE_FUNCTION_WRAP, true);
+            }
+            return (resolved, !is_manual);
         }
 
         let wildcard_id = Self::entry_key(WILDCARD_KEY_SCOPE, model);
-        if let Some(entry) = self.learned_modes.get(&wildcard_id) {
+        if let Some(entry) = self.lookup_valid_entry(&wildcard_id, now_ms) {
             let is_manual = entry.source == "manual";
-            return (normalize_runtime_mode(&entry.mode), !is_manual);
+            let resolved = normalize_runtime_mode(&entry.mode);
+            if !is_manual && prefer_function_wrap && resolved == transform::MODE_PASSTHROUGH {
+                return (transform::MODE_FUNCTION_WRAP, true);
+            }
+            return (resolved, !is_manual);
         }
 
-        (transform::MODE_PASSTHROUGH, true)
+        if prefer_function_wrap {
+            (transform::MODE_FUNCTION_WRAP, true)
+        } else {
+            (transform::MODE_PASSTHROUGH, true)
+        }
     }
 
     pub fn record_learned_mode(

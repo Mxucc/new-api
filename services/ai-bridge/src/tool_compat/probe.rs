@@ -121,13 +121,19 @@ pub(crate) fn is_tool_rejection_error(status: u16, body: &[u8]) -> bool {
     }
     let text = String::from_utf8_lossy(body).to_ascii_lowercase();
     text.contains("additional_tools")
+        || text.contains("configuration_update")
         || text.contains("custom")
+        || text.contains("namespace")
+        || text.contains("tool_search")
+        || text.contains("defer_loading")
+        || text.contains("local_shell")
+        || text.contains("apply_patch")
         || text.contains("tools")
         || text.contains("tool_choice")
         || text.contains("function")
         || text.contains("unknown parameter")
         || text.contains("unsupported parameter")
-        || text.contains("invalid_request")
+        || text.contains("unknown discriminator")
         || text.contains("grammar")
 }
 

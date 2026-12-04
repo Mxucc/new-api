@@ -38,8 +38,10 @@ use crate::{
             MODE_FLATTEN, MODE_FUNCTION_WRAP, MODE_PASSTHROUGH, MODE_XML_BRIDGE, PreparedRequest,
             ResponsesSseTranslator, ToolCatalogEntry, collect_client_tools,
             extract_response_output_text, extract_tool_calls_from_response_json, has_tool_history,
-            parse_responses_sse_summary_json, prepare_responses_request_with_catalog,
-            response_json_to_sse, text_denies_tool, transform_non_stream_responses_body,
+            is_orphan_code_mode_wait_only, parse_responses_sse_summary_json,
+            prepare_responses_request_with_catalog, response_json_to_sse,
+            should_prefer_function_wrap_in_auto, text_denies_tool,
+            transform_non_stream_responses_body,
         },
         truncate_str,
     },
@@ -89,7 +91,36 @@ fn frame_contains_early_tool_item(data: &Value) -> bool {
     data.get("item")
         .and_then(|it| it.get("type"))
         .and_then(Value::as_str)
-        .is_some_and(|ty| matches!(ty, "function_call" | "custom_tool_call"))
+        .is_some_and(|ty| {
+            matches!(
+                ty,
+                "function_call" | "custom_tool_call" | "local_shell_call" | "shell_call"
+            )
+        })
+}
+
+fn frame_is_wait_function_call(data: &Value) -> bool {
+    data.get("item").is_some_and(|it| {
+        it.get("type").and_then(Value::as_str) == Some("function_call")
+            && it.get("name").and_then(Value::as_str) == Some("wait")
+    })
+}
+
+fn can_trigger_orphan_wait_trap(raw_req: &Value, catalog: &[ToolCatalogEntry]) -> bool {
+    let has_code_mode_exec = catalog
+        .iter()
+        .any(|e| e.kind == "custom" && e.name == "exec");
+    let has_wait = catalog.iter().any(|e| e.name == "wait");
+    if !has_code_mode_exec || !has_wait {
+        return false;
+    }
+    !raw_req
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|it| it.get("type").and_then(Value::as_str) == Some("custom_tool_call"))
+        })
 }
 
 pub async fn forward_gpt_responses_nonstream(
@@ -111,10 +142,12 @@ pub async fn forward_gpt_responses_nonstream(
 
     state.tool_compat.inc_eligible();
     let tool_names: Vec<String> = client_tools.iter().map(|t| t.name.clone()).collect();
-    let (mut current_mode, is_auto) = state.tool_compat.resolve_mode(
+    let prefer_wrap = should_prefer_function_wrap_in_auto(&raw_json, &ctx.headers);
+    let (mut current_mode, is_auto) = state.tool_compat.resolve_mode_for_request(
         ctx.config.responses_tool_compat_mode,
         ctx.api_key.hash(),
         &model,
+        prefer_wrap,
     );
 
     let Some((mut prep, initial_body)) = prepare_mode_request(
@@ -256,6 +289,67 @@ pub async fn forward_gpt_responses_nonstream(
     let mut tool_calls = extract_tool_calls_from_response_json(&bridged);
     let mut assistant_text = extract_response_output_text(&bridged);
 
+    // Auto-retry with `function_wrap` if `passthrough` hit the Codex `code_mode_only` orphan-`wait`
+    // trap (upstream silently stripped `type: "custom"` `exec` while keeping `function` `wait`).
+    if is_auto
+        && current_mode == MODE_PASSTHROUGH
+        && is_orphan_code_mode_wait_only(&raw_json, &prep.catalog, &tool_calls)
+        && let Some((wrap_prep, wrap_body)) = prepare_mode_request(
+            None,
+            &raw_json,
+            prep.catalog.clone(),
+            MODE_FUNCTION_WRAP,
+            ctx.config.responses_tool_compat_session_wakeup,
+            None,
+        )
+    {
+        state.tool_compat.inc_nonstream_retry();
+        retried = true;
+        attempt_ctx.body = wrap_body;
+        if let Ok((retry_up, retry_permit)) =
+            execute_upstream_retrying_with_permit(&state, &attempt_ctx, permit).await
+        {
+            permit = retry_permit;
+            if (200..300).contains(&retry_up.upstream_status)
+                && !buffered_upstream_response_has_cyber_policy_error(&retry_up)
+            {
+                let next_raw = String::from_utf8_lossy(&retry_up.body).into_owned();
+                let retry_parsed = if is_event_stream_headers(&retry_up.headers) {
+                    parse_responses_sse_summary_json(&next_raw, &model)
+                } else {
+                    serde_json::from_slice::<Value>(&retry_up.body).unwrap_or(Value::Null)
+                };
+                if !retry_parsed.is_null() {
+                    current_mode = MODE_FUNCTION_WRAP;
+                    raw_upstream_text = next_raw;
+                    prep = wrap_prep;
+                    upstream = retry_up;
+                    bridged = transform_non_stream_responses_body(&retry_parsed, &prep);
+                    tool_calls = extract_tool_calls_from_response_json(&bridged);
+                    assistant_text = extract_response_output_text(&bridged);
+                }
+            } else {
+                let config = attempt_ctx.config.clone();
+                return response_from_upstream(
+                    &state,
+                    &config,
+                    attempt_ctx,
+                    retry_up,
+                    permit,
+                    queued,
+                )
+                .await;
+            }
+        } else {
+            log_proxy_request(&attempt_ctx, StatusCode::BAD_GATEWAY.as_u16(), queued, None);
+            return json_error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream request failed",
+                "bad_gateway",
+            );
+        }
+    }
+
     // Auto-retry with xml_bridge if 2xx response explicitly denied tool availability
     if is_auto
         && !prep.catalog.is_empty()
@@ -273,15 +367,6 @@ pub async fn forward_gpt_responses_nonstream(
     {
         state.tool_compat.inc_nonstream_retry();
         retried = true;
-        current_mode = MODE_XML_BRIDGE;
-        state.tool_compat.record_learned_mode(
-            ctx.api_key.hash(),
-            ctx.api_key.masked(),
-            &model,
-            MODE_XML_BRIDGE,
-            "live_denial_retry",
-            "非流式响应检测到工具不可用拒答，自动切换 xml_bridge 重试",
-        );
         attempt_ctx.body = xml_body;
         if let Ok((retry_up, retry_permit)) =
             execute_upstream_retrying_with_permit(&state, &attempt_ctx, permit).await
@@ -297,6 +382,15 @@ pub async fn forward_gpt_responses_nonstream(
                     serde_json::from_slice::<Value>(&retry_up.body).unwrap_or(Value::Null)
                 };
                 if !retry_parsed.is_null() {
+                    current_mode = MODE_XML_BRIDGE;
+                    state.tool_compat.record_learned_mode(
+                        ctx.api_key.hash(),
+                        ctx.api_key.masked(),
+                        &model,
+                        MODE_XML_BRIDGE,
+                        "live_denial_retry",
+                        "非流式响应检测到工具不可用拒答，自动切换 xml_bridge 重试",
+                    );
                     prep = xml_prep;
                     upstream = retry_up;
                     bridged = transform_non_stream_responses_body(&retry_parsed, &prep);
@@ -333,7 +427,9 @@ pub async fn forward_gpt_responses_nonstream(
         &upstream.body,
     );
 
-    if !tool_calls.is_empty() {
+    let orphan_wait_unrecovered = current_mode == MODE_PASSTHROUGH
+        && is_orphan_code_mode_wait_only(&raw_json, &prep.catalog, &tool_calls);
+    if !tool_calls.is_empty() && !orphan_wait_unrecovered {
         if current_mode != MODE_PASSTHROUGH {
             state.tool_compat.inc_bridged();
             state.tool_compat.add_restored_tool_calls(tool_calls.len());
@@ -425,10 +521,12 @@ pub async fn forward_gpt_responses_stream(
 
     state.tool_compat.inc_eligible();
     let tool_names: Vec<String> = client_tools.iter().map(|t| t.name.clone()).collect();
-    let (initial_mode, is_auto) = state.tool_compat.resolve_mode(
+    let prefer_wrap = should_prefer_function_wrap_in_auto(&raw_json, &ctx.headers);
+    let (initial_mode, is_auto) = state.tool_compat.resolve_mode_for_request(
         ctx.config.responses_tool_compat_mode,
         ctx.api_key.hash(),
         &model,
+        prefer_wrap,
     );
 
     let Some((initial_prep, initial_body)) = prepare_mode_request(
@@ -1015,8 +1113,12 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                         && sniff_ms > 0
                     {
                         let deadline = tokio::time::Instant::now() + Duration::from_millis(sniff_ms);
-                        let mut intercept_denied = false;
+                        let mut intercept_retry_mode: Option<&'static str> = None;
                         let mut saw_early_tool = false;
+                        let mut saw_wait_tool = false;
+                        let mut saw_non_wait_tool = false;
+                        let check_orphan_wait = current_mode == MODE_PASSTHROUGH
+                            && can_trigger_orphan_wait_trap(&raw_json, &prep.catalog);
 
                         loop {
                             let step = tokio::time::timeout_at(deadline, byte_stream.next()).await;
@@ -1037,7 +1139,15 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                                             parse_sse_frame_event_and_data(&frame.bytes)
                                         {
                                             if frame_contains_early_tool_item(&data_val) {
-                                                saw_early_tool = true;
+                                                if check_orphan_wait
+                                                    && frame_is_wait_function_call(&data_val)
+                                                    && !saw_non_wait_tool
+                                                {
+                                                    saw_wait_tool = true;
+                                                } else {
+                                                    saw_non_wait_tool = true;
+                                                    saw_early_tool = true;
+                                                }
                                             }
                                             let out = translator
                                                 .process_responses_event(&ev_name, &data_val);
@@ -1050,18 +1160,22 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                                         }
                                     }
 
-                                    // 0ms hold as soon as any tool call item starts!
-                                    if saw_early_tool || translator.tool_calls_emitted > 0 {
+                                    // 0ms hold as soon as any non-suspect tool call item starts!
+                                    if saw_early_tool
+                                        || (translator.tool_calls_emitted > 0
+                                            && (!check_orphan_wait || saw_non_wait_tool))
+                                    {
                                         break;
                                     }
                                     if translator.tool_calls_emitted == 0
                                         && text_denies_tool(translator.text_streamed())
                                     {
-                                        intercept_denied = true;
+                                        intercept_retry_mode = Some(MODE_XML_BRIDGE);
                                         break;
                                     }
-                                    if translator.text_streamed().chars().count()
+                                    if (translator.text_streamed().chars().count()
                                         >= STREAM_PREFLIGHT_SAFE_TEXT_CHARS
+                                        && !saw_wait_tool)
                                         || translator.completed_emitted
                                         || translator.error_emitted
                                     {
@@ -1076,46 +1190,53 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                                     if translator.tool_calls_emitted == 0
                                         && text_denies_tool(translator.text_streamed())
                                     {
-                                        intercept_denied = true;
+                                        intercept_retry_mode = Some(MODE_XML_BRIDGE);
                                     }
                                     break;
                                 }
                             }
                         }
 
-                        if intercept_denied
-                            && let Some((xml_prep, xml_body)) = prepare_mode_request(
+                        if intercept_retry_mode.is_none()
+                            && check_orphan_wait
+                            && saw_wait_tool
+                            && !saw_non_wait_tool
+                        {
+                            let prelim_summary =
+                                parse_responses_sse_summary_json(&bridged_sse_trace, &model);
+                            let prelim_calls =
+                                extract_tool_calls_from_response_json(&prelim_summary);
+                            if is_orphan_code_mode_wait_only(&raw_json, &prep.catalog, &prelim_calls)
+                            {
+                                intercept_retry_mode = Some(MODE_FUNCTION_WRAP);
+                            }
+                        }
+
+                        if let Some(target_mode) = intercept_retry_mode
+                            && let Some((retry_prep, retry_body)) = prepare_mode_request(
                                 None,
                                 &raw_json,
                                 prep.catalog.clone(),
-                                MODE_XML_BRIDGE,
+                                target_mode,
                                 ctx.config.responses_tool_compat_session_wakeup,
                                 Some(true),
                             )
                         {
-                            // Drop poisoned upstream stream & transparently retry with xml_bridge!
+                            // Drop poisoned upstream stream & transparently retry with `target_mode`!
                             drop(byte_stream);
                             state.tool_compat.inc_stream_retry();
                             stream_retried = true;
-                            current_mode = MODE_XML_BRIDGE;
-                            state.tool_compat.record_learned_mode(
-                                ctx.api_key.hash(),
-                                ctx.api_key.masked(),
-                                &model,
-                                MODE_XML_BRIDGE,
-                                "stream_denial_retry",
-                                "流式前瞻拦截到工具不可用拒答，自动切换 xml_bridge 透明重连",
-                            );
                             info!(
-                                event = "tool_compat_stream_denial_recovered",
+                                event = "tool_compat_stream_preflight_recovered",
                                 api_key_masked = ctx.api_key.masked(),
                                 api_key_hash = ctx.api_key.hash(),
                                 model = %model,
-                                "intercepted tool-unavailable refusal in SSE preflight buffer; retrying with xml_bridge"
+                                target_mode = target_mode,
+                                "intercepted broken tool response in SSE preflight buffer; retrying transparently"
                             );
 
-                            prep = xml_prep;
-                            ctx.body = xml_body;
+                            prep = retry_prep;
+                            ctx.body = retry_body;
                             let retry_future = execute_upstream(&ctx);
                             tokio::pin!(retry_future);
                             let retry_resp = loop {
@@ -1130,6 +1251,19 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                                     upstream_status = new_up.status().as_u16();
                                     upstream_headers = new_up.headers().clone();
                                     is_sse = is_event_stream_headers(&upstream_headers);
+                                    current_mode = target_mode;
+                                    if (200..300).contains(&upstream_status)
+                                        && target_mode == MODE_XML_BRIDGE
+                                    {
+                                        state.tool_compat.record_learned_mode(
+                                            ctx.api_key.hash(),
+                                            ctx.api_key.masked(),
+                                            &model,
+                                            MODE_XML_BRIDGE,
+                                            "stream_denial_retry",
+                                            "流式前瞻拦截到工具不可用拒答，自动切换 xml_bridge 透明重连",
+                                        );
+                                    }
                                     upstream = new_up;
                                     buffered_emitted.clear();
                                     raw_sse_trace.clear();
@@ -1392,29 +1526,41 @@ fn build_gpt_responses_sse_response_with_initial_retry(
                             && let Ok(parsed_val) = serde_json::from_slice::<Value>(&body)
                         {
                             let mut bridged = transform_non_stream_responses_body(&parsed_val, &prep);
-                            if is_auto
+                            let prelim_calls = extract_tool_calls_from_response_json(&bridged);
+                            let retry_target_mode = if is_auto
+                                && current_mode == MODE_PASSTHROUGH
+                                && is_orphan_code_mode_wait_only(&raw_json, &prep.catalog, &prelim_calls)
+                            {
+                                Some(MODE_FUNCTION_WRAP)
+                            } else if is_auto
                                 && !prep.catalog.is_empty()
                                 && current_mode != MODE_XML_BRIDGE
-                                && extract_tool_calls_from_response_json(&bridged).is_empty()
+                                && prelim_calls.is_empty()
                                 && text_denies_tool(&extract_response_output_text(&bridged))
-                                && let Some((xml_prep, xml_body)) = prepare_mode_request(
+                            {
+                                Some(MODE_XML_BRIDGE)
+                            } else {
+                                None
+                            };
+                            if let Some(target_mode) = retry_target_mode
+                                && let Some((retry_prep, retry_body)) = prepare_mode_request(
                                     None,
                                     &raw_json,
                                     prep.catalog.clone(),
-                                    MODE_XML_BRIDGE,
+                                    target_mode,
                                     ctx.config.responses_tool_compat_session_wakeup,
                                     Some(true),
                                 )
                             {
                                 state.tool_compat.inc_stream_retry();
                                 stream_retried = true;
-                                current_mode = MODE_XML_BRIDGE;
-                                prep = xml_prep;
-                                ctx.body = xml_body;
+                                ctx.body = retry_body;
                                 if let Ok(retry_resp) = execute_upstream(&ctx).await
                                     && retry_resp.status().is_success()
                                     && let Ok(retry_bytes) = retry_resp.bytes().await
                                 {
+                                    current_mode = target_mode;
+                                    prep = retry_prep;
                                     let retry_raw = String::from_utf8_lossy(&retry_bytes);
                                     let retry_val = serde_json::from_slice::<Value>(&retry_bytes)
                                         .unwrap_or_else(|_| parse_responses_sse_summary_json(&retry_raw, &model));
@@ -1549,7 +1695,9 @@ fn finalize_stream_observability(
     let tool_calls = extract_tool_calls_from_response_json(&summary_json);
     let assistant_text = extract_response_output_text(&summary_json);
 
-    if !tool_calls.is_empty() {
+    let orphan_wait_unrecovered = mode_used == MODE_PASSTHROUGH
+        && is_orphan_code_mode_wait_only(&raw_json, &prep.catalog, &tool_calls);
+    if !tool_calls.is_empty() && !orphan_wait_unrecovered {
         if mode_used != MODE_PASSTHROUGH {
             state.tool_compat.inc_bridged();
             state.tool_compat.add_restored_tool_calls(tool_calls.len());

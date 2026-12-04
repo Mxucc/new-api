@@ -45,11 +45,14 @@ fn scope_guard_only_matches_responses_gpt_text_models_with_tools() {
     assert!(is_gpt_text_model("gpt-5.3-codex"));
     assert!(is_gpt_text_model("GPT-4o-mini"));
     assert!(is_gpt_text_model("gpt-6-astra"));
+    assert!(is_gpt_text_model("gpt-6.2-sol"));
+    assert!(is_gpt_text_model("codex-auto-review"));
+    assert!(is_gpt_text_model("o3-mini"));
+    assert!(is_gpt_text_model("o4-mini"));
 
     assert!(!is_gpt_text_model("claude-sonnet-4-5"));
     assert!(!is_gpt_text_model("gemini-2.5-pro"));
     assert!(!is_gpt_text_model("deepseek-r1"));
-    assert!(!is_gpt_text_model("o3-mini"));
     assert!(!is_gpt_text_model("gpt-image-1"));
     assert!(!is_gpt_text_model("gpt-image-2"));
     assert!(!is_gpt_text_model("gpt-4o-audio-preview"));
@@ -594,4 +597,506 @@ fn hot_path_stream_and_image_tool_checks_avoid_full_dom_misclassification() {
     assert!(crate::responses_chat::uses_image_generation_tool(
         &actual_image_tool
     ));
+}
+
+#[tokio::test]
+async fn codex_0174_responses_lite_code_mode_only_bridges_25kb_exec_and_collaboration_namespace_streaming()
+ {
+    let long_exec_desc = format!(
+        " JavaScript REPL code_mode_only preamble. {}\nTAIL_MARKER: await tools.exec_command({{ cmd: \"ls\" }});",
+        "x".repeat(25_500)
+    );
+    let client_req_json = json!({
+        "model": "gpt-6.2-sol",
+        "stream": true,
+        "instructions": "You are Codex.",
+        "client_metadata": {
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+        },
+        "input": [
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "custom",
+                        "name": "exec",
+                        "namespace": "functions",
+                        "description": long_exec_desc,
+                        "format": {
+                            "type": "grammar",
+                            "syntax": "lark",
+                            "definition": "start: /[\\s\\S]+/"
+                        }
+                    },
+                    {
+                        "type": "function",
+                        "name": "wait",
+                        "namespace": "functions",
+                        "description": "Wait on a background exec cell.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "cell_id": { "type": "string" } },
+                            "required": ["cell_id"]
+                        }
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "collaboration",
+                        "description": "Multi-agent orchestration tools.",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "list_agents",
+                                "description": "List spawned agents.",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path_prefix": {
+                                            "type": "string",
+                                            "encrypted": true
+                                        }
+                                    }
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "type": "function",
+                        "name": "mcp__ologs__get_profile",
+                        "description": "Read MCP profile.",
+                        "defer_loading": true,
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "id": { "type": "string" } }
+                        }
+                    },
+                    {
+                        "type": "tool_search"
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "internal_chat_message_metadata_passthrough": { "turn_id": "t_1" },
+                "content": [{ "type": "input_text", "text": "Inspect xx.xlsx and check agents" }]
+            },
+            {
+                "type": "configuration_update",
+                "reasoning": { "effort": "xhigh" }
+            }
+        ]
+    });
+
+    // Upstream streams 3 function calls:
+    // 0: `exec` with delta-only arguments (`output_item.done` has empty `"arguments": ""`)
+    // 1: `collaboration__list_agents`
+    // 2: `mcp__ologs__get_profile`
+    let sse_stream = [
+        format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({"type":"response.created","response":{"id":"resp_lite_1","model":"gpt-6.2-sol"}})
+        ),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({
+                "type":"response.output_item.added",
+                "output_index": 0,
+                "item": {"id":"fc_exec1","call_id":"call_exec1","type":"function_call","name":"exec","arguments":"","status":"in_progress"}
+            })
+        ),
+        format!(
+            "event: response.function_call_arguments.delta\ndata: {}\n\n",
+            json!({
+                "type":"response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_exec1",
+                "delta": "{\"input\":\"const r = await tools.exec_command({ cmd: \\\"python3 read_xlsx.py\\\" });\"}"
+            })
+        ),
+        format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({
+                "type":"response.output_item.done",
+                "output_index": 0,
+                "item": {"id":"fc_exec1","call_id":"call_exec1","type":"function_call","name":"exec","arguments":"","status":"completed"}
+            })
+        ),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({
+                "type":"response.output_item.added",
+                "output_index": 1,
+                "item": {"id":"fc_collab1","call_id":"call_collab1","type":"function_call","name":"collaboration__list_agents","arguments":"","status":"in_progress"}
+            })
+        ),
+        format!(
+            "event: response.function_call_arguments.delta\ndata: {}\n\n",
+            json!({
+                "type":"response.function_call_arguments.delta",
+                "output_index": 1,
+                "item_id": "fc_collab1",
+                "delta": "{\"path_prefix\":\"/root\"}"
+            })
+        ),
+        format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({
+                "type":"response.output_item.done",
+                "output_index": 1,
+                "item": {"id":"fc_collab1","call_id":"call_collab1","type":"function_call","name":"collaboration__list_agents","arguments":"","status":"completed"}
+            })
+        ),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({
+                "type":"response.output_item.added",
+                "output_index": 2,
+                "item": {"id":"fc_mcp1","call_id":"call_mcp1","type":"function_call","name":"mcp__ologs__get_profile","arguments":"","status":"in_progress"}
+            })
+        ),
+        format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({
+                "type":"response.output_item.done",
+                "output_index": 2,
+                "item": {"id":"fc_mcp1","call_id":"call_mcp1","type":"function_call","name":"mcp__ologs__get_profile","arguments":"{\"id\":\"42\"}","status":"completed"}
+            })
+        ),
+        format!(
+            "event: response.completed\ndata: {}\n\n",
+            json!({"type":"response.completed","response":{"id":"resp_lite_1","status":"completed","output":[]}})
+        ),
+    ]
+    .concat();
+
+    let (upstream_base_url, captured_rx, server) =
+        spawn_delayed_streaming_response_sequence_server(vec![DelayedStreamingResponse::new(
+            "text/event-stream; charset=utf-8",
+            vec![(Bytes::from(sse_stream), Duration::ZERO)],
+            Duration::ZERO,
+        )]);
+
+    let mut config = retry_test_config();
+    config.upstream_base_url = upstream_base_url;
+    config.max_body_bytes = 256 * 1024;
+    let state = Arc::new(AppState::new(config).unwrap());
+    let peer_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::AUTHORIZATION, "Bearer sk-codex-0174-lite")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-openai-internal-codex-responses-lite", "true")
+        .body(Body::from(serde_json::to_vec(&client_req_json).unwrap()))
+        .unwrap();
+
+    let response = handle_protocol(State(state.clone()), ConnectInfo(peer_addr), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sse_out = String::from_utf8(
+        to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    // Verify upstream received promoted `function_wrap` on the VERY FIRST attempt!
+    let cap = captured_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let up_req: Value = serde_json::from_slice(&cap.body).unwrap();
+    assert_eq!(up_req["reasoning"]["effort"], "xhigh");
+    let up_input = up_req["input"].as_array().unwrap();
+    assert_eq!(
+        up_input.len(),
+        1,
+        "additional_tools & configuration_update stripped"
+    );
+    assert!(
+        up_input[0]
+            .get("internal_chat_message_metadata_passthrough")
+            .is_none()
+    );
+
+    let up_tools = up_req["tools"].as_array().unwrap();
+    assert!(
+        !up_tools.iter().any(|t| t["type"] == "tool_search"),
+        "tool_search must be stripped when deferred tools are hydrated"
+    );
+    let up_exec = up_tools.iter().find(|t| t["name"] == "exec").unwrap();
+    assert_eq!(up_exec["type"], "function");
+    assert!(
+        up_exec["description"]
+            .as_str()
+            .unwrap()
+            .contains("TAIL_MARKER: await tools.exec_command"),
+        "25.5KB exec description tail must NOT be truncated"
+    );
+    let up_collab = up_tools
+        .iter()
+        .find(|t| t["name"] == "collaboration__list_agents")
+        .unwrap();
+    assert!(
+        up_collab["parameters"]["properties"]["path_prefix"]
+            .get("encrypted")
+            .is_none(),
+        "Codex internal encrypted schema annotation must be stripped"
+    );
+
+    // Parse client SSE frames and verify restored items
+    let mut added_items = Vec::new();
+    let mut done_items = Vec::new();
+    for line in sse_out.lines() {
+        if let Some(d) = line.strip_prefix("data: ")
+            && d != "[DONE]"
+            && let Ok(v) = serde_json::from_str::<Value>(d)
+        {
+            match v.get("type").and_then(Value::as_str) {
+                Some("response.output_item.added") => added_items.push(v["item"].clone()),
+                Some("response.output_item.done") => done_items.push(v["item"].clone()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        done_items.len(),
+        3,
+        "expected 3 tool calls in SSE: {sse_out}"
+    );
+
+    // 0: `exec` restored as `custom_tool_call` with delta-accumulated JS input and no `"namespace"`
+    assert_eq!(done_items[0]["type"], "custom_tool_call");
+    assert_eq!(done_items[0]["name"], "exec");
+    assert!(done_items[0].get("namespace").is_none());
+    assert!(
+        done_items[0]["input"]
+            .as_str()
+            .unwrap()
+            .contains("python3 read_xlsx.py")
+    );
+    assert_eq!(added_items[0]["id"], done_items[0]["id"]);
+
+    // 1: `collaboration__list_agents` restored as `list_agents` + `namespace: "collaboration"` on BOTH added & done!
+    assert_eq!(added_items[1]["name"], "list_agents");
+    assert_eq!(added_items[1]["namespace"], "collaboration");
+    assert_eq!(done_items[1]["type"], "function_call");
+    assert_eq!(done_items[1]["name"], "list_agents");
+    assert_eq!(done_items[1]["namespace"], "collaboration");
+    assert_eq!(done_items[1]["arguments"], "{\"path_prefix\":\"/root\"}");
+
+    // 2: `mcp__ologs__get_profile` NOT mis-split into `namespace: "mcp"`!
+    assert_eq!(done_items[2]["name"], "mcp__ologs__get_profile");
+    assert!(done_items[2].get("namespace").is_none());
+
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn streaming_orphan_wait_in_passthrough_intercepts_and_recovers_via_function_wrap() {
+    let client_req_json = json!({
+        "model": "gpt-6.2-sol",
+        "stream": true,
+        "input": [{"role": "user", "content": "read xx.xlsx"}],
+        "tools": [
+            {
+                "type": "custom",
+                "name": "exec",
+                "description": "JavaScript REPL with tools.exec_command",
+                "format": {"type": "grammar", "syntax": "lark", "definition": "start: /[\\s\\S]+/"}
+            },
+            {
+                "type": "function",
+                "name": "wait",
+                "description": "Wait on an existing background exec cell",
+                "parameters": {"type": "object", "properties": {"cell_id": {"type": "string"}}}
+            }
+        ]
+    });
+
+    // Attempt 1 (`passthrough`): upstream silently dropped `custom` `exec` and emitted orphan `wait`
+    let orphan_wait_sse = [
+        format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({"type":"response.created","response":{"id":"resp_bad_wait","model":"gpt-6.2-sol"}})
+        ),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_w1","call_id":"call_w1","type":"function_call","name":"wait","arguments":"","status":"in_progress"}})
+        ),
+        format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc_w1","call_id":"call_w1","type":"function_call","name":"wait","arguments":"{\"cell_id\":\"1\"}","status":"completed"}})
+        ),
+        format!(
+            "event: response.completed\ndata: {}\n\n",
+            json!({"type":"response.completed","response":{"id":"resp_bad_wait","status":"completed","output":[]}})
+        ),
+    ]
+    .concat();
+
+    // Attempt 2 (`function_wrap`): upstream now sees `exec` as a function tool and calls it!
+    let recovered_exec_sse = [
+        format!(
+            "event: response.created\ndata: {}\n\n",
+            json!({"type":"response.created","response":{"id":"resp_good_exec","model":"gpt-6.2-sol"}})
+        ),
+        format!(
+            "event: response.output_item.added\ndata: {}\n\n",
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_e1","call_id":"call_e1","type":"function_call","name":"exec","arguments":"","status":"in_progress"}})
+        ),
+        format!(
+            "event: response.output_item.done\ndata: {}\n\n",
+            json!({"type":"response.output_item.done","output_index":0,"item":{"id":"fc_e1","call_id":"call_e1","type":"function_call","name":"exec","arguments":"{\"input\":\"await tools.exec_command({ cmd: 'ls -la' })\"}","status":"completed"}})
+        ),
+        format!(
+            "event: response.completed\ndata: {}\n\n",
+            json!({"type":"response.completed","response":{"id":"resp_good_exec","status":"completed","output":[]}})
+        ),
+    ]
+    .concat();
+
+    let (upstream_base_url, captured_rx, server) =
+        spawn_delayed_streaming_response_sequence_server(vec![
+            DelayedStreamingResponse::new(
+                "text/event-stream; charset=utf-8",
+                vec![(Bytes::from(orphan_wait_sse), Duration::ZERO)],
+                Duration::ZERO,
+            ),
+            DelayedStreamingResponse::new(
+                "text/event-stream; charset=utf-8",
+                vec![(Bytes::from(recovered_exec_sse), Duration::ZERO)],
+                Duration::ZERO,
+            ),
+        ]);
+
+    let mut config = retry_test_config();
+    config.upstream_base_url = upstream_base_url;
+    config.responses_tool_compat_stream_sniff_ms = 1200;
+    let state = Arc::new(AppState::new(config.clone()).unwrap());
+    let peer_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(header::AUTHORIZATION, "Bearer sk-orphan-wait-test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&client_req_json).unwrap()))
+        .unwrap();
+
+    let response = handle_protocol(State(state.clone()), ConnectInfo(peer_addr), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sse_out = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    assert!(
+        !sse_out.contains("call_w1"),
+        "orphan wait call must NOT leak to client: {sse_out}"
+    );
+    assert!(sse_out.contains("\"custom_tool_call\""), "sse: {sse_out}");
+    assert!(sse_out.contains("ls -la"), "sse: {sse_out}");
+
+    let _cap1 = captured_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let cap2 = captured_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let req2: Value = serde_json::from_slice(&cap2.body).unwrap();
+    assert_eq!(req2["tools"][0]["type"], "function");
+    assert_eq!(req2["tools"][0]["name"], "exec");
+
+    let snap = state.tool_compat.admin_snapshot(&config, 20);
+    assert_eq!(snap.stream_retries, 1);
+    assert_eq!(snap.learned_modes.len(), 1);
+    assert_eq!(snap.learned_modes[0].mode, "function_wrap");
+
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn responses_websocket_upgrade_fast_fails_with_local_426_and_zero_upstream_calls() {
+    let config = retry_test_config();
+    let state = Arc::new(AppState::new(config).unwrap());
+    let peer_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/responses")
+        .header(header::AUTHORIZATION, "Bearer sk-ws-fast-fail-1234")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = handle_protocol(State(state), ConnectInfo(peer_addr), request).await;
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::UPGRADE)
+            .and_then(|v| v.to_str().ok()),
+        Some("HTTP/1.1")
+    );
+    let body_bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(body_json["code"], "websocket_unsupported");
+}
+
+#[test]
+fn rejection_and_denial_classifiers_avoid_false_positives_and_match_customer_screenshots() {
+    use crate::tool_compat::{probe::is_tool_rejection_error, transform::text_denies_tool};
+
+    // Unrelated 400 context_length_exceeded must NOT trigger tool schema downgrade!
+    assert!(!is_tool_rejection_error(
+        400,
+        br#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input exceeds maximum context length."}}"#
+    ));
+    assert!(is_tool_rejection_error(
+        400,
+        br#"{"error":{"type":"invalid_request_error","message":"Unknown discriminator 'configuration_update' in input"}}"#
+    ));
+
+    // Customer screenshot exact phrases MUST trigger denial recovery:
+    assert!(text_denies_tool(
+        "这次重试仍未读到 xx.xlsx。刚才调用的是任务等待接口，返回“任务不存在”，并未实际访问文件。当前可调用工具中缺少后台文件读取和命令执行接口。"
+    ));
+    assert!(text_denies_tool(
+        "本轮重新检查了可调用的工具列表，仍没有本地文件读写、Python、PowerShell 或终端执行工具。"
+    ));
+
+    // Normal domain prose must NOT trigger false-positive retries:
+    assert!(!text_denies_tool(
+        "普通访客角色无法使用管理员设置页面，请先切换账号。"
+    ));
+    assert!(!text_denies_tool(
+        "I do not have access to your private production database credentials."
+    ));
+
+    // Shell alias (`bash`) fitted onto V8 `code_mode_only` `exec` must use `text(...)` (V8 has no `console`):
+    let catalog = crate::tool_compat::transform::collect_client_tools(&json!({
+        "tools": [{
+            "type": "custom",
+            "name": "exec",
+            "description": "Evaluates JS in V8 with await tools.exec_command(...); no console; use text(value)."
+        }]
+    }));
+    let fitted = crate::tool_compat::transform::fit_tool_call(
+        crate::tool_compat::transform::ParsedToolCall {
+            id: "call_alias_1".into(),
+            name: "bash".into(),
+            kind: "function".into(),
+            namespace: None,
+            arguments: "{\"cmd\":\"ls -la\"}".into(),
+            input: String::new(),
+            orig_name: "bash".into(),
+        },
+        &catalog,
+    );
+    assert_eq!(fitted.kind, "custom");
+    assert_eq!(fitted.name, "exec");
+    assert!(fitted.input.contains("tools.exec_command"));
+    assert!(fitted.input.contains("typeof text === \"function\""));
 }
