@@ -171,52 +171,236 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		// startGroupIndex: the group index to start searching from
 		// startGroupIndex: 开始搜索的分组索引
 		startGroupIndex := 0
+		hasSavedGroupIndex := false
 		crossGroupRetry := common.GetContextKeyBool(param.Ctx, constant.ContextKeyTokenCrossGroupRetry)
 
 		if lastGroupIndex, exists := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex); exists {
 			if idx, ok := lastGroupIndex.(int); ok {
 				startGroupIndex = idx
+				hasSavedGroupIndex = true
 			}
 		}
 
 		usedIDs := usedChannelIDsFromContext(param.Ctx)
-		attemptFilters := filters
 		if crossGroupRetry && len(usedIDs) > 0 {
-			attemptFilters = append(slices.Clone(filters), dto.ChannelFilter{
-				Kind:               dto.FilterExcludeChannels,
-				ExcludedChannelIDs: usedIDs,
-			})
+			if len(usedIDs) >= maxAutoTotalAttempts {
+				return nil, param.TokenGroup, nil
+			}
+			const ginKeyAutoWrapped = "auto_group_wrapped"
+			hasWrapped := param.Ctx != nil && param.Ctx.GetBool(ginKeyAutoWrapped)
 			policy := RequestPolicy(param.Ctx)
 			failedGroup := policy.SelectedGroup
 			if failedGroup == "" {
 				failedGroup = common.GetContextKeyString(param.Ctx, constant.ContextKeyAutoGroup)
 			}
-			if policy.LastAttemptForceGroupSwitch &&
-				startGroupIndex >= 0 && startGroupIndex+1 < len(autoGroups) &&
-				autoGroups[startGroupIndex] == failedGroup {
+			if !hasSavedGroupIndex && failedGroup != "" {
+				if idx := slices.Index(autoGroups, failedGroup); idx >= 0 {
+					startGroupIndex = idx
+				}
+			}
+			if startGroupIndex < 0 || startGroupIndex >= len(autoGroups) {
+				hasWrapped = true
+				if param.Ctx != nil {
+					param.Ctx.Set(ginKeyAutoWrapped, true)
+				}
+				startGroupIndex = ((startGroupIndex % len(autoGroups)) + len(autoGroups)) % len(autoGroups)
+			}
+
+			if policy.LastAttemptForceGroupSwitch {
 				policy.LastAttemptForceGroupSwitch = false
-				startGroupIndex++
-				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, startGroupIndex)
-				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
-				param.SetRetry(0)
-				affinityRetryOffset = 0
+				if len(autoGroups) > 1 && autoGroups[startGroupIndex] == failedGroup {
+					if startGroupIndex+1 >= len(autoGroups) {
+						hasWrapped = true
+						if param.Ctx != nil {
+							param.Ctx.Set(ginKeyAutoWrapped, true)
+						}
+					}
+					startGroupIndex = (startGroupIndex + 1) % len(autoGroups)
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, startGroupIndex)
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
+					param.SetRetry(0)
+					affinityRetryOffset = 0
+					if param.Ctx != nil {
+						param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+					}
+				}
+			}
+
+			perGroupMaxRetries := min(common.RetryTimes, 1)
+			if len(autoGroups) == 1 {
+				perGroupMaxRetries = min(common.RetryTimes, maxAutoTotalAttempts-1)
+			}
+			targetMinAttempts := min(common.RetryTimes+1, maxAutoTotalAttempts)
+			totalAttemptsAfterThis := len(usedIDs) + 1
+
+			untriedFilters := append(slices.Clone(filters), dto.ChannelFilter{
+				Kind:               dto.FilterExcludeChannels,
+				ExcludedChannelIDs: usedIDs,
+			})
+
+			// Phase 1: Search untried channels across all autoGroups (wrapping around so
+			// other groups are tried first on severe failures while remaining channels in
+			// earlier groups or failedGroup are still reachable if later groups lack the model).
+			var lookupErr error
+			for step := range len(autoGroups) {
+				if startGroupIndex+step >= len(autoGroups) {
+					hasWrapped = true
+				}
+				idx := (startGroupIndex + step) % len(autoGroups)
+				autoGroup := autoGroups[idx]
+				groupRetry := param.GetRetry()
+				priorityRetry := max(groupRetry-affinityRetryOffset, 0)
+				if step > 0 {
+					groupRetry = 0
+					priorityRetry = 0
+				}
+				logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
+
+				candidate, groupErr := model.GetRandomSatisfiedChannel(
+					autoGroup,
+					param.ModelName,
+					priorityRetry,
+					untriedFilters,
+				)
+				if groupErr != nil {
+					lookupErr = groupErr
+				}
+				if groupErr != nil || candidate == nil {
+					continue
+				}
+
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
+				logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
+				if step > 0 && param.Ctx != nil {
+					param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+					if !hasWrapped {
+						param.SetRetry(0)
+					}
+				}
+				if hasWrapped && param.Ctx != nil {
+					param.Ctx.Set(ginKeyAutoWrapped, true)
+				}
+
+				if totalAttemptsAfterThis >= maxAutoTotalAttempts {
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, len(autoGroups))
+					param.SetRetry(common.RetryTimes)
+					return candidate, autoGroup, nil
+				}
+
+				if !hasWrapped {
+					if groupRetry >= perGroupMaxRetries {
+						if idx+1 < len(autoGroups) {
+							common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, idx+1)
+							param.SetRetry(0)
+							param.ResetRetryNextTry()
+							if param.Ctx != nil {
+								param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+							}
+							return candidate, autoGroup, nil
+						}
+						if totalAttemptsAfterThis < targetMinAttempts {
+							if param.Ctx != nil {
+								param.Ctx.Set(ginKeyAutoWrapped, true)
+								param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+							}
+							common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, 0)
+							param.SetRetry(totalAttemptsAfterThis - 1)
+						} else {
+							common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, len(autoGroups))
+							param.SetRetry(common.RetryTimes)
+						}
+						return candidate, autoGroup, nil
+					}
+					// Check whether any untried channel still exists in [idx .. len(autoGroups)-1]
+					// if we have already satisfied targetMinAttempts; if none exist, mark budget
+					// exhausted on this attempt so DecideRelayRetry logs attempt_budget_exhausted.
+					if totalAttemptsAfterThis >= targetMinAttempts {
+						nextExcluded := append(slices.Clone(filters), dto.ChannelFilter{
+							Kind:               dto.FilterExcludeChannels,
+							ExcludedChannelIDs: append(slices.Clone(usedIDs), candidate.Id),
+						})
+						moreInForwardPass := false
+						for remIdx := idx; remIdx < len(autoGroups); remIdx++ {
+							if rem, remErr := model.GetRandomSatisfiedChannel(autoGroups[remIdx], param.ModelName, 0, nextExcluded); remErr == nil && rem != nil {
+								moreInForwardPass = true
+								break
+							}
+						}
+						if !moreInForwardPass {
+							common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, len(autoGroups))
+							param.SetRetry(common.RetryTimes)
+							return candidate, autoGroup, nil
+						}
+					}
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, idx)
+					return candidate, autoGroup, nil
+				}
+
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, (idx+1)%len(autoGroups))
+				if totalAttemptsAfterThis >= targetMinAttempts {
+					param.SetRetry(common.RetryTimes)
+				} else {
+					param.SetRetry(totalAttemptsAfterThis - 1)
+				}
+				return candidate, autoGroup, nil
+			}
+
+			// Phase 2: Every unique channel across autoGroups has been tried once, but
+			// total attempts are still below `min(common.RetryTimes+1, maxAutoTotalAttempts)`
+			// (for example, a single Sub2API pool channel `#6` serves `/v1/responses`).
+			// Reuse eligible channels in round-robin order (avoiding immediate back-to-back
+			// repeats when >=2 channels exist) so configured retries actually execute.
+			if len(usedIDs) >= targetMinAttempts {
+				return nil, param.TokenGroup, lookupErr
+			}
+			if param.Ctx != nil {
+				param.Ctx.Set(ginKeyAutoWrapped, true)
 				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
 			}
+			lastUsedID := usedIDs[len(usedIDs)-1]
+			avoidLastFilters := append(slices.Clone(filters), dto.ChannelFilter{
+				Kind:               dto.FilterExcludeChannels,
+				ExcludedChannelIDs: []int{lastUsedID},
+			})
+			for _, passFilters := range [][]dto.ChannelFilter{avoidLastFilters, filters} {
+				for step := range len(autoGroups) {
+					idx := (startGroupIndex + step) % len(autoGroups)
+					autoGroup := autoGroups[idx]
+					candidate, groupErr := model.GetRandomSatisfiedChannel(
+						autoGroup,
+						param.ModelName,
+						0,
+						passFilters,
+					)
+					if groupErr != nil {
+						lookupErr = groupErr
+						continue
+					}
+					if candidate == nil {
+						continue
+					}
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
+					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, (idx+1)%len(autoGroups))
+					if totalAttemptsAfterThis >= targetMinAttempts {
+						param.SetRetry(common.RetryTimes)
+					} else {
+						param.SetRetry(totalAttemptsAfterThis - 1)
+					}
+					return candidate, autoGroup, nil
+				}
+			}
+			return nil, param.TokenGroup, lookupErr
 		}
 
+		// Initial attempt (len(usedIDs) == 0) or non-cross-group auto selection
 		perGroupMaxRetries := min(common.RetryTimes, 1)
 		if len(autoGroups) == 1 {
 			perGroupMaxRetries = min(common.RetryTimes, maxAutoTotalAttempts-1)
 		}
-
-		// A later group can still serve the model after an earlier lookup fails.
 		var lookupErr error
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
-			// Calculate priorityRetry for current group
-			// 计算当前分组的 priorityRetry
 			groupRetry := param.GetRetry()
-			// A new group starts from its highest priority without the affinity offset.
 			if i > startGroupIndex {
 				groupRetry = 0
 			}
@@ -227,53 +411,34 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
-				attemptFilters,
+				filters,
 			)
 			if groupErr != nil {
 				lookupErr = groupErr
 			}
 			if groupErr != nil || candidate == nil {
-				// Current group has no available channel for this model, try next group
-				// 当前分组没有该模型的可用渠道，尝试下一个分组
 				logger.LogDebug(param.Ctx, "No available channel in group %s for model %s at priorityRetry %d, trying next group", autoGroup, param.ModelName, priorityRetry)
-				// 重置状态以尝试下一个分组
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
-				// Reset retry counter so outer loop can continue for next group
-				// 重置重试计数器，以便外层循环可以为下一个分组继续
 				param.SetRetry(0)
 				affinityRetryOffset = 0
-				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+				if param.Ctx != nil {
+					param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+				}
 				continue
 			}
 			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
-			logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
-
-			// Prepare state for next retry
-			// 为下一次重试准备状态
-			if crossGroupRetry {
-				totalBudgetReached := len(usedIDs) > 0 && len(usedIDs)+1 >= maxAutoTotalAttempts
-				if totalBudgetReached {
-					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, len(autoGroups))
-					param.SetRetry(common.RetryTimes)
-				} else if groupRetry >= perGroupMaxRetries {
-					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
-					if i+1 < len(autoGroups) {
-						logger.LogDebug(param.Ctx, "Current group %s retries exhausted (groupRetry=%d >= perGroupMaxRetries=%d), preparing switch to next group for next retry", autoGroup, groupRetry, perGroupMaxRetries)
-						param.SetRetry(0)
-						param.ResetRetryNextTry()
-						param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
-					} else {
-						param.SetRetry(common.RetryTimes)
-					}
-				} else {
-					common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+			if crossGroupRetry && groupRetry >= perGroupMaxRetries && i+1 < len(autoGroups) {
+				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
+				param.SetRetry(0)
+				param.ResetRetryNextTry()
+				if param.Ctx != nil {
+					param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
 				}
 			} else {
-				// Stay in current group, save current state
-				// 保持在当前分组，保存当前状态
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
 			}
+			logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
 			return candidate, autoGroup, nil
 		}
 		return nil, param.TokenGroup, lookupErr
@@ -425,7 +590,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	usingGroup := retry.TokenGroup
 	var channel *model.Channel
 	var selectGroup string
-	if retry.GetRetry() == 0 {
+	if retry.GetRetry() == 0 && len(usedChannelIDsFromContext(c)) == 0 {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)

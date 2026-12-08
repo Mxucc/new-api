@@ -194,7 +194,120 @@ func TestAutoCrossGroupFailoverSkipsExhaustedAndTimedOutGroupsWithoutSpinning(t 
 			}
 		}
 
-		assert.Equal(t, []int{3101, 3102}, tried, "must try each single-channel group at most once instead of spinning RetryTimes+1 per group")
+		assert.Equal(t, []int{3101, 3102, 3101, 3102, 3101, 3102}, tried, "must switch group on every retry without spinning in g1, and alternate up to maxAutoTotalAttempts")
+		events := RequestPolicy(ctx).Events()
+		require.NotEmpty(t, events)
+		assert.Equal(t, "attempt_budget_exhausted", events[len(events)-1].Decision.Reason)
+	})
+
+	t.Run("single pool channel in codex-plus retries full RetryTimes budget on 502 when trailing auto groups lack model", func(t *testing.T) {
+		ResetAutoGroupHealthForTest()
+		const modelName = "gpt-6.2-sol"
+		createChannelSelectAutoGroupsChannel(t, db, 6, "g1", modelName)
+		createChannelSelectAutoGroupsChannel(t, db, 3199, "g2", "claude-only-model")
+		model.InitChannelCache()
+		common.RetryTimes = 3
+
+		gin.SetMode(gin.TestMode)
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		ctx.Set("original_model", modelName)
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "g1")
+		common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"g1", "g2", "g3"})
+		common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+
+		first, firstGroup, selErr := SelectChannelForRequest(ctx, modelName, &RetryParam{
+			Ctx: ctx, TokenGroup: "auto", ModelName: modelName,
+		})
+		require.Nil(t, selErr)
+		require.NotNil(t, first)
+		assert.Equal(t, 6, first.Id)
+		assert.Equal(t, "g1", firstGroup)
+
+		retryParam := &RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: modelName, Retry: common.GetPointer(0)}
+		upstream502 := types.NewOpenAIError(errors.New("Upstream request failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+
+		var tried []int
+		for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+			var ch *model.Channel
+			var group string
+			if len(tried) == 0 {
+				ch, group = first, firstGroup
+			} else {
+				var err error
+				ch, group, err = CacheGetRandomSatisfiedChannel(retryParam)
+				require.NoError(t, err)
+				if ch == nil {
+					break
+				}
+			}
+			RequestPolicy(ctx).BeginAttempt(ch, group)
+			AppendUsedChannel(ctx, ch.Id)
+			tried = append(tried, ch.Id)
+			decision := DecideRelayRetry(ctx, upstream502, common.RetryTimes-retryParam.GetRetry())
+			RecordPolicyFailure(ctx, ch.Id, upstream502, decision)
+			if decision.Action != "retry" {
+				break
+			}
+		}
+
+		assert.Equal(t, []int{6, 6, 6, 6}, tried, "single pool channel must retry RetryTimes+1 attempts instead of aborting after 1 attempt")
+		events := RequestPolicy(ctx).Events()
+		require.NotEmpty(t, events)
+		assert.Equal(t, PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}, events[len(events)-1].Decision)
+	})
+
+	t.Run("multi-channel primary group wraps back to untried sibling channels on 502 when trailing auto groups lack model", func(t *testing.T) {
+		ResetAutoGroupHealthForTest()
+		const modelName = "gpt-5.4-responses"
+		createChannelSelectAutoGroupsChannelWithPriority(t, db, 3301, "g1", modelName, 10)
+		createChannelSelectAutoGroupsChannelWithPriority(t, db, 3302, "g1", modelName, 5)
+		createChannelSelectAutoGroupsChannelWithPriority(t, db, 3303, "g1", modelName, 1)
+		model.InitChannelCache()
+		common.RetryTimes = 2
+
+		gin.SetMode(gin.TestMode)
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		ctx.Set("original_model", modelName)
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, "g1")
+		common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"g1", "g2", "g3"})
+		common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+
+		first, firstGroup, selErr := SelectChannelForRequest(ctx, modelName, &RetryParam{
+			Ctx: ctx, TokenGroup: "auto", ModelName: modelName,
+		})
+		require.Nil(t, selErr)
+		require.NotNil(t, first)
+
+		retryParam := &RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: modelName, Retry: common.GetPointer(0)}
+		upstream502 := types.NewOpenAIError(errors.New("Upstream request failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+
+		var tried []int
+		for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+			var ch *model.Channel
+			var group string
+			if len(tried) == 0 {
+				ch, group = first, firstGroup
+			} else {
+				var err error
+				ch, group, err = CacheGetRandomSatisfiedChannel(retryParam)
+				require.NoError(t, err)
+				if ch == nil {
+					break
+				}
+			}
+			RequestPolicy(ctx).BeginAttempt(ch, group)
+			AppendUsedChannel(ctx, ch.Id)
+			tried = append(tried, ch.Id)
+			decision := DecideRelayRetry(ctx, upstream502, common.RetryTimes-retryParam.GetRetry())
+			RecordPolicyFailure(ctx, ch.Id, upstream502, decision)
+			if decision.Action != "retry" {
+				break
+			}
+		}
+
+		assert.Equal(t, []int{3301, 3302, 3303}, tried, "must wrap back to g1's remaining untried channels when g2/g3 lack the model")
 	})
 
 	t.Run("severe 502 or transport failure switches group immediately and cools down broken group", func(t *testing.T) {
